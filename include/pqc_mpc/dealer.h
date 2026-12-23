@@ -44,6 +44,11 @@ class TrustedDealer : public std::enable_shared_from_this<TrustedDealer> {
   // `moduli` lists the prime fields arithmetic MACs are needed for.
   static std::shared_ptr<TrustedDealer> create(uint32_t n, const std::vector<uint32_t>& moduli,
                                                uint32_t rho_bits = 40);
+  // A dealer that uses keys the parties chose themselves (one GlobalKeys per
+  // party, e.g. from dealer-free preprocessing). It still learns those keys:
+  // this exists only to supply material that has no dealer-free protocol yet
+  // (edaBits) in hybrid deployments and tests.
+  static std::shared_ptr<TrustedDealer> create_with_keys(std::vector<GlobalKeys> keys);
   std::shared_ptr<CorrelatedRandomness> endpoint(uint32_t party);
   uint32_t parties() const { return n_; }
   uint32_t theta(uint32_t modulus) const;

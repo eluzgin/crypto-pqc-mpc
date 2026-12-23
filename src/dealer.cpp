@@ -62,6 +62,12 @@ TrustedDealer::TrustedDealer(uint32_t n, const std::vector<uint32_t>& moduli, ui
   }
 }
 
+std::shared_ptr<TrustedDealer> TrustedDealer::create_with_keys(std::vector<GlobalKeys> keys) {
+  auto d = std::shared_ptr<TrustedDealer>(new TrustedDealer(uint32_t(keys.size()), {}, 40));
+  d->keys_ = std::move(keys);
+  return d;
+}
+
 uint32_t TrustedDealer::theta(uint32_t modulus) const { return uint32_t(keys_[0].alpha(modulus).size()); }
 
 std::shared_ptr<CorrelatedRandomness> TrustedDealer::endpoint(uint32_t party) {

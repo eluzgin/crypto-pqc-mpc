@@ -30,7 +30,7 @@ recovers `w1`.
 | edaBit≤2η (rejection sampling, only validity bits opened) | `bounded_edabits` |
 | BoolEval (GMW, one opening per AND layer) | `gmw_eval`: SIMD over coefficients, public wires local, wires freed after last use |
 | Garble / SharedInput / PublicInput (Fig. 5, WRK) | `garble_offline`, `garbler_public_labels`, `garbled_evaluate` |
-| F_Corr | `TrustedDealer` (see Security) |
+| F_Corr | `pre::PreprocessedRandomness` for bits and triples (§6); `TrustedDealer` for edaBits |
 
 ### Authenticated garbling
 
@@ -118,14 +118,82 @@ calls, and messages carry the round index, so out-of-order delivery is buffered.
 `MPCCrypto_step`, but for n parties. Contexts in the middle of a protocol cannot
 be serialized: coroutine frames are opaque. Key shares and messages can.
 
-## 6. Security
+## 6. Dealer-free preprocessing (Boolean half of F_Corr)
+
+The parties generate random bits and AND triples themselves. This is secure
+against n−1 malicious parties and post-quantum throughout. `ot.h` and
+`preprocess.h` implement it in four layers.
+
+1. **ML-KEM (FIPS 203).** `mlkem.cpp` is byte-identical to OpenSSL 3.6 for
+   key generation from a seed, and the two interoperate for encapsulation and
+   decapsulation at all three levels. `ctest` runs this as
+   `openssl_mlkem_interop`.
+2. **Base OT (Masny-Rindal style over ML-KEM).** The receiver, with choice
+   bit b, generates an ML-KEM key (t_hat_b, rho) and a uniform r_{1-b}. It
+   sends r_b = t_hat_b − H(r_{1-b}) and r_{1-b}. The sender rebuilds both keys
+   as r_c + H(r_{1-c}) and encapsulates to each. H maps into the public-key
+   space and is bound to (sid, receiver, sender, column). Party j's choice
+   string in its λ base OTs with every peer is its global key Δ_j. There are
+   ML-KEM-768 OTs for λ = 128 and ML-KEM-1024 for λ = 256. This happens once
+   per party set (3 rounds), and the result persists as `OtSetup`.
+3. **Correlated OT extension (IKNP with the KOS15 check).** The receiver
+   expands both seeds of each column with SHAKE128 and sends
+   u = G(k0) ⊕ G(k1) ⊕ x. The sender gets q = t ⊕ x·Δ_j after transposing,
+   which is exactly the TinyOT MAC relation M = K ⊕ x·Δ. κ + 40 padding rows,
+   with choices independent for each peer, hide x in the KOS check. The sender
+   then verifies Σχ_i q_i = Σχ_i t_i ⊕ (Σχ_i x_i)·Δ over GF(2^λ). This takes
+   3 rounds per extension, with all peers in parallel. A per-pair counter keeps
+   PRG streams fresh across calls.
+4. **TinyOT (WRK17).**
+   * *aBits:* every party authenticates the same random bits toward all peers.
+     40 coin-tossed linear combinations, each masked by one extra bit, are
+     opened with MAC checks. The opened values are echoed, which catches a
+     party that used different bits with different peers.
+   * *Leaky AND:* for each pair, one correlation-robust hash call per MAC key
+     yields both the half-AND bit (shares of x_j·y_i) and the block half-AND
+     (shares of x_j·Φ_i, where Φ_i is a share of y·Δ). Parties publish
+     d = z ⊕ r and echo it. They then check ⊕_i H_i = (xy ⊕ z)·Δ = 0. The
+     check is compressed to one GF(2^λ) element per party with coin-tossed
+     coefficients chosen after all messages are fixed, then committed before
+     it is opened. A cheater learns a bit of x with probability 1/2 of being
+     caught.
+   * *Bucketing:* a coin-tossed permutation groups the leaky triples into
+     buckets of B = ⌈1 + ρ/log2 L⌉ (3 for 2^20 triples, 4 for 2^16). Each bucket
+     opens d = y_1 ⊕ y_m and combines (x_1 ⊕ x_m, y_1, z_1 ⊕ z_m ⊕ d·x_m).
+     The bucket-size formula follows WRK's analysis and should be checked
+     against the paper in review.
+
+`PreprocessProtocol` runs these steps in chunks (2^16 triples by default) and
+returns a `PreprocessedRandomness` store. The store serves requests in the
+order the protocols make them, serializes, and forwards edaBit requests to a
+fallback provider. Tests cover:
+
+* COT relations for every pair, including after setup serialization.
+* KOS rejecting a receiver with corrupted seeds.
+* Triples opened and checked for c = a·b, for n = 2 and 3.
+* Fault injection: flipped half-AND bits are caught by the triple check.
+* GMW and authenticated garbling on dealer-free material.
+* A full ML-DSA-44 threshold signature whose bits and triples are all
+  dealer-free.
+
+**Not yet dealer-free:** edaBits (arithmetic MACs mod q and p plus matching
+bits). The plan is OT-based oblivious linear evaluation for BDOZ MACs (θ keys
+per pair), then edaBits as in Escudero et al. (CRYPTO 2020). The global α keys
+are already sampled by each party in `OtSetup`.
+
+**Cost (n = 2, one machine):** about 520 bytes of traffic per triple. One
+ML-DSA-44 presign attempt needs about 457k triples, which took 7 s and 356 MB
+with a 1.5× margin. The cost is dominated by the u matrices and the per-triple
+block half-AND. Silent OT and newer triple protocols are the natural next
+optimization.
+
+## 7. Security
 
 See README §Security for the full list. The main points:
 
-* **Trusted dealer.** `TrustedDealer` stands in for F_Corr, so this build is
-  *not* dealer-free. A dealer-free F_Corr (TinyOT from OT extension with PQ base
-  OTs, and an edaBit protocol) is the main piece of missing work. Everything
-  above the `CorrelatedRandomness` interface is unchanged by that swap.
+* **Partly dealer-free.** Bits and triples come from the protocol in §6.
+  edaBits still come from a dealer, which can recover the key. Removing it is
+  the main missing piece.
 * **Classical proof.** The paper's proof is for classical adversaries in the
   ROM. Choose λ = 256 for symmetric margin.
 * **Channels and broadcast.** Authenticated, private pairwise channels are
