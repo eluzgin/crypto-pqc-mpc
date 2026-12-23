@@ -18,6 +18,9 @@ add_library(pqc_mpc
   src/keccak.cpp
   src/random.cpp
   src/mldsa.cpp
+  src/mlkem.cpp
+  src/ot.cpp
+  src/preprocess.cpp
   src/shares.cpp
   src/dealer.cpp
   src/protocol.cpp
@@ -48,7 +51,8 @@ endif()
 if(PQMPC_BUILD_TESTS)
   enable_testing()
   add_executable(pqc_mpc_tests tests/test_main.cpp tests/test_primitives.cpp tests/test_circuits.cpp
-                               tests/test_mpc.cpp tests/test_tmldsa.cpp)
+                               tests/test_mpc.cpp tests/test_tmldsa.cpp
+                               tests/test_preprocess.cpp)
   target_link_libraries(pqc_mpc_tests PRIVATE pqc_mpc)
   add_test(NAME unit_fast COMMAND pqc_mpc_tests --fast)
   add_test(NAME threshold_mldsa COMMAND pqc_mpc_tests --slow)
@@ -60,6 +64,12 @@ if(PQMPC_BUILD_TESTS)
     NO_DEFAULT_PATH)
   if(NOT OPENSSL_BIN)
     find_program(OPENSSL_BIN openssl)
+  endif()
+  add_executable(pqc_mpc_kemtool tests/kemtool.cpp)
+  target_link_libraries(pqc_mpc_kemtool PRIVATE pqc_mpc)
+  if(OPENSSL_BIN)
+    add_test(NAME openssl_mlkem_interop
+      COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/scripts/openssl_mlkem_interop.sh $<TARGET_FILE:pqc_mpc_kemtool> ${OPENSSL_BIN})
   endif()
   if(OPENSSL_BIN AND PQMPC_BUILD_EXAMPLES)
     add_test(NAME openssl_interop

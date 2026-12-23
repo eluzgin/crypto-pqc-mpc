@@ -1,0 +1,481 @@
+#include "pqc_mpc/ot.h"
+
+#include "pqc_mpc/keccak.h"
+#include "pqc_mpc/mpc.h"
+#include "pqc_mpc/random.h"
+
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_CRYPTO))
+#include <arm_neon.h>
+#define PQMPC_CLMUL_NEON 1
+#elif defined(__PCLMUL__)
+#include <wmmintrin.h>
+#define PQMPC_CLMUL_X86 1
+#endif
+
+namespace pqc_mpc::ot {
+
+// ===================================================================== GF(2^k)
+
+namespace {
+
+inline void clmul64(uint64_t a, uint64_t b, uint64_t& lo, uint64_t& hi) {
+#if defined(PQMPC_CLMUL_NEON)
+  const uint64x2_t r = vreinterpretq_u64_p128(vmull_p64(poly64_t(a), poly64_t(b)));
+  lo = vgetq_lane_u64(r, 0);
+  hi = vgetq_lane_u64(r, 1);
+#elif defined(PQMPC_CLMUL_X86)
+  const __m128i r = _mm_clmulepi64_si128(_mm_set_epi64x(0, int64_t(a)), _mm_set_epi64x(0, int64_t(b)), 0);
+  lo = uint64_t(_mm_cvtsi128_si64(r));
+  hi = uint64_t(_mm_extract_epi64(r, 1));
+#else
+  // Portable fallback: 4-bit windows for the low word, bitwise for the high word.
+  uint64_t tab[16];
+  tab[0] = 0;
+  tab[1] = b;
+  for (int i = 2; i < 16; i += 2) {
+    tab[i] = tab[i / 2] << 1;
+    tab[i + 1] = tab[i] ^ b;
+  }
+  uint64_t l = 0;
+  for (int s = 60; s >= 0; s -= 4) l = (l << 4) ^ tab[(a >> s) & 15];
+  uint64_t h = 0;
+  for (int i = 1; i < 64; ++i) h ^= (b >> (64 - i)) & (0 - ((a >> i) & 1));
+  lo = l;
+  hi = h;
+#endif
+}
+
+#if PQMPC_LAMBDA_BITS == 128
+constexpr int kTaps[3] = {1, 2, 7};  // x^128 = x^7 + x^2 + x + 1
+#else
+constexpr int kTaps[3] = {2, 5, 10};  // x^256 = x^10 + x^5 + x^2 + 1
+#endif
+
+}  // namespace
+
+void gf_mul_acc(Wide& acc, const Block& a, const Block& b) {
+  for (size_t i = 0; i < kBlockWords; ++i)
+    for (size_t j = 0; j < kBlockWords; ++j) {
+      uint64_t lo, hi;
+      clmul64(a.w[i], b.w[j], lo, hi);
+      acc.w[i + j] ^= lo;
+      acc.w[i + j + 1] ^= hi;
+    }
+}
+
+Block gf_reduce(const Wide& in) {
+  Wide a = in;
+  for (size_t w = 2 * kBlockWords - 1; w >= kBlockWords; --w) {
+    const uint64_t v = a.w[w];
+    a.w[w] = 0;
+    const size_t lo = w - kBlockWords;
+    uint64_t l = v, h = 0;
+    for (int t : kTaps) {
+      l ^= v << t;
+      h ^= v >> (64 - t);
+    }
+    a.w[lo] ^= l;
+    a.w[lo + 1] ^= h;
+  }
+  Block r;
+  for (size_t i = 0; i < kBlockWords; ++i) r.w[i] = a.w[i];
+  return r;
+}
+
+Block gf_mul(const Block& a, const Block& b) {
+  Wide acc;
+  gf_mul_acc(acc, a, b);
+  return gf_reduce(acc);
+}
+
+// ===================================================================== hashing
+
+CrHash::CrHash(const Bytes& sid, uint32_t domain) : domain_(domain) {
+  Sha3_256 h;
+  h.absorb_str("pqc_mpc/crhash/").absorb(sid).absorb_u32(domain);
+  Bytes k = h.digest();
+  std::memcpy(key_, k.data(), 32);
+}
+
+void CrHash::operator()(uint64_t tweak, const Block& x, Block& out, uint8_t& bit) const {
+  // SHAKE128(x || key || tweak || domain), one permutation.
+  uint64_t st[25] = {};
+  constexpr size_t W = kBlockWords;
+  for (size_t i = 0; i < W; ++i) st[i] = x.w[i];
+  for (size_t i = 0; i < 4; ++i) st[W + i] = key_[i];
+  st[W + 4] = tweak;
+  st[W + 5] = uint64_t(domain_) | (uint64_t(0x1F) << 32);
+  st[20] ^= uint64_t(0x80) << 56;
+  keccak_f1600(st);
+  for (size_t i = 0; i < W; ++i) out.w[i] = st[i];
+  bit = uint8_t(st[W] & 1);
+}
+
+void transpose64(uint64_t a[64]) {
+  // Recursive block swap: at step j, exchange the off-diagonal j x j blocks.
+  uint64_t m = 0x00000000FFFFFFFFULL;
+  for (int j = 32; j != 0; j >>= 1, m ^= (m << j)) {
+    for (int k = 0; k < 64; k = ((k | j) + 1) & ~j) {
+      const uint64_t t = ((a[k] >> j) ^ a[k | j]) & m;
+      a[k] ^= t << j;
+      a[k | j] ^= t;
+    }
+  }
+}
+
+// ===================================================================== setup
+
+mlkem::Level base_ot_kem() { return kLambdaBits >= 256 ? mlkem::Level::ML_KEM_1024 : mlkem::Level::ML_KEM_768; }
+
+namespace {
+
+inline uint8_t delta_bit(const Block& d, size_t c) { return uint8_t((d.w[c / 64] >> (c % 64)) & 1); }
+
+void sample_vec(Keccak& xof, int k, mlkem::PolyVec& v) {
+  v.assign(k, mlkem::Poly{});
+  uint8_t buf[168];
+  for (auto& p : v) {
+    int n = 0;
+    while (n < mlkem::N) {
+      xof.squeeze(buf, sizeof(buf));
+      for (size_t i = 0; i + 3 <= sizeof(buf) && n < mlkem::N; i += 3) {
+        const int d1 = buf[i] | ((buf[i + 1] & 0x0F) << 8);
+        const int d2 = (buf[i + 1] >> 4) | (buf[i + 2] << 4);
+        if (d1 < mlkem::Q) p[n++] = int16_t(d1);
+        if (d2 < mlkem::Q && n < mlkem::N) p[n++] = int16_t(d2);
+      }
+    }
+  }
+}
+
+// H: {0,1}* -> public-key space (uniform t_hat), bound to the OT instance.
+mlkem::PolyVec hash_to_key(const Bytes& sid, uint32_t recv, uint32_t send, uint32_t col, const uint8_t* r,
+                           size_t len, int k) {
+  Shake128 x;
+  x.absorb_str("pqc_mpc/ot/h2k/").absorb(sid).absorb_u32(recv).absorb_u32(send).absorb_u32(col).absorb(r, len);
+  mlkem::PolyVec v;
+  sample_vec(x, k, v);
+  return v;
+}
+
+OtSetup::Seed derive_seed(const Bytes& sid, uint32_t recv, uint32_t send, uint32_t col, uint8_t b, const Bytes& key) {
+  Sha3_256 h;
+  h.absorb_str("pqc_mpc/ot/seed/").absorb(sid).absorb_u32(recv).absorb_u32(send).absorb_u32(col).absorb_u8(b).absorb(key);
+  Bytes d = h.digest();
+  OtSetup::Seed s;
+  std::memcpy(s.data(), d.data(), 32);
+  return s;
+}
+
+void vec_add(mlkem::PolyVec& a, const mlkem::PolyVec& b, int sign) {
+  for (size_t i = 0; i < a.size(); ++i)
+    for (int j = 0; j < mlkem::N; ++j) {
+      int v = a[i][j] + sign * b[i][j];
+      v %= mlkem::Q;
+      if (v < 0) v += mlkem::Q;
+      a[i][j] = int16_t(v);
+    }
+}
+
+}  // namespace
+
+Task<std::shared_ptr<OtSetup>> base_ot_setup(Protocol& P, const std::vector<uint32_t>& moduli) {
+  const uint32_t n = P.parties(), me = P.party();
+  constexpr size_t kappa = kLambdaBits;
+  auto S = std::make_shared<OtSetup>();
+  S->n = n;
+  S->me = me;
+  Prg prg;
+  prg.fill(S->gk.delta.w, kBlockBytes);
+  for (uint32_t m : moduli) {
+    std::vector<uint32_t> a(theta_for_modulus(m));
+    for (auto& x : a) x = prg.uniform(m);
+    S->gk.alphas.emplace_back(m, std::move(a));
+  }
+  S->sid = co_await agree_session_id(P, "ot-setup");
+  S->send_seed.assign(n, {});
+  S->recv_seed0.assign(n, {});
+  S->recv_seed1.assign(n, {});
+  S->extensions.assign(n, 0);
+
+  const auto L = base_ot_kem();
+  const int k = mlkem::params(L).k;
+  const size_t tb = size_t(384) * k;
+  const size_t ctb = mlkem::params(L).ct_bytes();
+  const auto others = P.everyone_else();
+
+  // Round 1: base-OT receiver toward every peer, choice bits = my delta.
+  std::vector<std::vector<Bytes>> dks(n);
+  std::vector<Writer> w1(n);
+  Bytes enc(tb);
+  for (uint32_t j = 0; j < n; ++j) {
+    if (j == me) continue;
+    dks[j].resize(kappa);
+    for (size_t c = 0; c < kappa; ++c) {
+      const uint8_t b = delta_bit(S->gk.delta, c);
+      auto kp = mlkem::keygen(L);
+      mlkem::PolyVec tb_vec, other;
+      mlkem::decode_t(L, kp.ek.data(), tb_vec);
+      {
+        uint8_t seed[32];
+        prg.fill(seed, 32);
+        Shake128 x;
+        x.absorb(seed, 32);
+        sample_vec(x, k, other);
+      }
+      Bytes other_enc(tb);
+      mlkem::encode_t(other, other_enc.data());
+      const auto h = hash_to_key(S->sid, me, j, uint32_t(c), other_enc.data(), tb, k);
+      vec_add(tb_vec, h, -1);  // r_b = t_b - H(r_{1-b})
+      mlkem::encode_t(tb_vec, enc.data());
+      w1[j].raw(kp.ek.data() + tb, 32);  // rho
+      if (b == 0) {
+        w1[j].raw(enc.data(), tb);
+        w1[j].raw(other_enc.data(), tb);
+      } else {
+        w1[j].raw(other_enc.data(), tb);
+        w1[j].raw(enc.data(), tb);
+      }
+      dks[j][c] = std::move(kp.dk);
+    }
+  }
+  auto in1 = co_await P.exchange(make_outbox(w1, others), others);
+
+  // Round 2: base-OT sender toward every peer.
+  std::vector<Writer> w2(n);
+  for (uint32_t j = 0; j < n; ++j) {
+    if (j == me) continue;
+    Reader rd(in1[j]);
+    S->recv_seed0[j].resize(kappa);
+    S->recv_seed1[j].resize(kappa);
+    for (size_t c = 0; c < kappa; ++c) {
+      const uint8_t* rho = rd.ptr(32);
+      const uint8_t* r0 = rd.ptr(tb);
+      const uint8_t* r1 = rd.ptr(tb);
+      mlkem::PolyVec v0, v1;
+      check(mlkem::decode_t(L, r0, v0) && mlkem::decode_t(L, r1, v1), ErrorCode::Abort,
+            "base OT: non-canonical key share from party " + std::to_string(j));
+      vec_add(v0, hash_to_key(S->sid, j, me, uint32_t(c), r1, tb, k), +1);
+      vec_add(v1, hash_to_key(S->sid, j, me, uint32_t(c), r0, tb, k), +1);
+      for (int b = 0; b < 2; ++b) {
+        Bytes ek(tb + 32);
+        mlkem::encode_t(b ? v1 : v0, ek.data());
+        std::memcpy(ek.data() + tb, rho, 32);
+        Bytes ct;
+        Bytes key = mlkem::encaps(L, ek, ct);
+        (b ? S->recv_seed1 : S->recv_seed0)[j][c] = derive_seed(S->sid, j, me, uint32_t(c), uint8_t(b), key);
+        w2[j].raw(ct.data(), ct.size());
+      }
+    }
+    rd.expect_done();
+  }
+  auto in2 = co_await P.exchange(make_outbox(w2, others), others);
+
+  for (uint32_t j = 0; j < n; ++j) {
+    if (j == me) continue;
+    Reader rd(in2[j]);
+    S->send_seed[j].resize(kappa);
+    for (size_t c = 0; c < kappa; ++c) {
+      const uint8_t* c0 = rd.ptr(ctb);
+      const uint8_t* c1 = rd.ptr(ctb);
+      const uint8_t b = delta_bit(S->gk.delta, c);
+      Bytes ct(b ? c1 : c0, (b ? c1 : c0) + ctb);
+      Bytes key = mlkem::decaps(L, dks[j][c], ct);
+      S->send_seed[j][c] = derive_seed(S->sid, me, j, uint32_t(c), b, key);
+    }
+    rd.expect_done();
+  }
+  co_return S;
+}
+
+// ===================================================================== serialization
+
+Bytes OtSetup::serialize() const {
+  Writer w;
+  w.raw("PQOT", 4);
+  w.u32(1);
+  w.u32(uint32_t(kLambdaBits));
+  w.u32(n);
+  w.u32(me);
+  gk.serialize(w);
+  w.bytes(sid);
+  for (uint32_t j = 0; j < n; ++j) {
+    if (j == me) continue;
+    w.u64(extensions[j]);
+    for (size_t c = 0; c < kLambdaBits; ++c) {
+      w.raw(send_seed[j][c].data(), 32);
+      w.raw(recv_seed0[j][c].data(), 32);
+      w.raw(recv_seed1[j][c].data(), 32);
+    }
+  }
+  return w.take();
+}
+
+std::shared_ptr<OtSetup> OtSetup::deserialize(const Bytes& b) {
+  Reader r(b);
+  check(std::memcmp(r.ptr(4), "PQOT", 4) == 0, ErrorCode::Format, "ot setup: bad magic");
+  check(r.u32() == 1, ErrorCode::Format, "ot setup: unsupported version");
+  check(r.u32() == kLambdaBits, ErrorCode::Format, "ot setup: lambda mismatch");
+  auto S = std::make_shared<OtSetup>();
+  S->n = r.u32();
+  S->me = r.u32();
+  check(S->n >= 2 && S->n <= 1024 && S->me < S->n, ErrorCode::Format, "ot setup: bad party indices");
+  S->gk = GlobalKeys::deserialize(r);
+  S->sid = r.bytes();
+  S->send_seed.assign(S->n, {});
+  S->recv_seed0.assign(S->n, {});
+  S->recv_seed1.assign(S->n, {});
+  S->extensions.assign(S->n, 0);
+  for (uint32_t j = 0; j < S->n; ++j) {
+    if (j == S->me) continue;
+    S->extensions[j] = r.u64();
+    S->send_seed[j].resize(kLambdaBits);
+    S->recv_seed0[j].resize(kLambdaBits);
+    S->recv_seed1[j].resize(kLambdaBits);
+    for (size_t c = 0; c < kLambdaBits; ++c) {
+      r.raw(S->send_seed[j][c].data(), 32);
+      r.raw(S->recv_seed0[j][c].data(), 32);
+      r.raw(S->recv_seed1[j][c].data(), 32);
+    }
+  }
+  r.expect_done();
+  return S;
+}
+
+// ===================================================================== extension
+
+namespace {
+
+void expand_column(const OtSetup::Seed& seed, uint64_t ext, uint64_t* out, size_t words) {
+  Shake128 x;
+  x.absorb_str("pqc_mpc/ot/prg/").absorb(seed.data(), 32).absorb(&ext, 8);
+  x.squeeze(out, words * 8);
+}
+
+// Columns (kappa x mw words) -> rows (mw*64 blocks).
+std::vector<Block> cols_to_rows(const std::vector<uint64_t>& cols, size_t mw) {
+  std::vector<Block> rows(mw * 64);
+  uint64_t a[64];
+  for (size_t g = 0; g < mw; ++g)
+    for (size_t h = 0; h < kBlockWords; ++h) {
+      for (size_t r = 0; r < 64; ++r) a[r] = cols[(64 * h + r) * mw + g];
+      transpose64(a);
+      for (size_t s = 0; s < 64; ++s) rows[64 * g + s].w[h] = a[s];
+    }
+  return rows;
+}
+
+std::vector<Block> chi_values(const uint8_t seed[32], size_t count) {
+  Shake128 x;
+  x.absorb_str("pqc_mpc/ot/kos/").absorb(seed, 32);
+  std::vector<Block> v(count);
+  x.squeeze(v.data(), count * kBlockBytes);
+  return v;
+}
+
+}  // namespace
+
+Task<void> cot_extend_all(Protocol& P, OtSetup& S, const std::vector<uint8_t>& choice, BoolShares& out) {
+  const uint32_t n = P.parties(), me = P.party();
+  check(S.n == n && S.me == me, ErrorCode::BadArg, "cot: setup does not match protocol");
+  constexpr size_t kappa = kLambdaBits;
+  const size_t m = choice.size();
+  const size_t mw = (m + kappa + 40 + 63) / 64;
+  const size_t rows = mw * 64;
+  const auto others = P.everyone_else();
+  Prg prg;
+
+  // Round 1 (receiver): u^c = G(k0_c) ^ G(k1_c) ^ x.
+  std::vector<std::vector<uint64_t>> xcol(n), tcol(n);
+  std::vector<Writer> w1(n);
+  std::vector<uint64_t> g1(mw), u(mw);
+  for (uint32_t j = 0; j < n; ++j) {
+    if (j == me) continue;
+    auto& x = xcol[j];
+    x.assign(mw, 0);
+    prg.fill(x.data(), mw * 8);  // random padding choices (independent per peer)
+    for (size_t i = 0; i < m; ++i) {
+      const uint64_t bit = uint64_t(1) << (i % 64);
+      x[i / 64] = (x[i / 64] & ~bit) | (choice[i] ? bit : 0);
+    }
+    tcol[j].assign(kappa * mw, 0);
+    for (size_t c = 0; c < kappa; ++c) {
+      uint64_t* t = tcol[j].data() + c * mw;
+      expand_column(S.recv_seed0[j][c], S.extensions[j], t, mw);
+      expand_column(S.recv_seed1[j][c], S.extensions[j], g1.data(), mw);
+      for (size_t i = 0; i < mw; ++i) u[i] = t[i] ^ g1[i] ^ x[i];
+      w1[j].raw(u.data(), mw * 8);
+    }
+  }
+  auto in1 = co_await P.exchange(make_outbox(w1, others), others);
+
+  // Round 2 (sender): q^c = G(k_{delta_c}) ^ delta_c * u^c; send a fresh KOS seed.
+  std::vector<std::vector<uint64_t>> qcol(n);
+  std::vector<std::array<uint8_t, 32>> chi_seed(n);
+  std::vector<Writer> w2(n);
+  for (uint32_t j = 0; j < n; ++j) {
+    if (j == me) continue;
+    Reader rd(in1[j]);
+    qcol[j].assign(kappa * mw, 0);
+    for (size_t c = 0; c < kappa; ++c) {
+      const uint8_t* up = rd.ptr(mw * 8);
+      uint64_t* q = qcol[j].data() + c * mw;
+      expand_column(S.send_seed[j][c], S.extensions[j], q, mw);
+      if (delta_bit(S.gk.delta, c)) {
+        std::memcpy(u.data(), up, mw * 8);
+        for (size_t i = 0; i < mw; ++i) q[i] ^= u[i];
+      }
+    }
+    rd.expect_done();
+    prg.fill(chi_seed[j].data(), 32);
+    w2[j].raw(chi_seed[j].data(), 32);
+  }
+  auto in2 = co_await P.exchange(make_outbox(w2, others), others);
+
+  // Round 3 (receiver): rows, KOS check values.
+  out = BoolShares(n, me, m);
+  out.bit = choice;
+  std::vector<Writer> w3(n);
+  for (uint32_t j = 0; j < n; ++j) {
+    if (j == me) continue;
+    check(in2[j].size() == 32, ErrorCode::Format, "cot: bad KOS seed");
+    std::vector<Block> t = cols_to_rows(tcol[j], mw);
+    tcol[j].clear();
+    tcol[j].shrink_to_fit();
+    const auto chi = chi_values(in2[j].data(), rows);
+    Block xt;
+    Wide tt;
+    for (size_t i = 0; i < rows; ++i) {
+      if ((xcol[j][i / 64] >> (i % 64)) & 1) xt ^= chi[i];
+      gf_mul_acc(tt, chi[i], t[i]);
+    }
+    const Block ttr = gf_reduce(tt);
+    w3[j].raw(xt.w, kBlockBytes);
+    w3[j].raw(ttr.w, kBlockBytes);
+    for (size_t i = 0; i < m; ++i) out.M(j, i) = t[i];
+  }
+  auto in3 = co_await P.exchange(make_outbox(w3, others), others);
+
+  // Sender: verify q~ = t~ ^ x~ * delta.
+  for (uint32_t j = 0; j < n; ++j) {
+    if (j == me) continue;
+    std::vector<Block> q = cols_to_rows(qcol[j], mw);
+    qcol[j].clear();
+    qcol[j].shrink_to_fit();
+    const auto chi = chi_values(chi_seed[j].data(), rows);
+    Wide qt;
+    for (size_t i = 0; i < rows; ++i) gf_mul_acc(qt, chi[i], q[i]);
+    Reader rd(in3[j]);
+    Block xt, ttr;
+    rd.raw(xt.w, kBlockBytes);
+    rd.raw(ttr.w, kBlockBytes);
+    rd.expect_done();
+    if (gf_reduce(qt) != (ttr ^ gf_mul(xt, S.gk.delta)))
+      fail(ErrorCode::Abort, "cot: KOS consistency check failed for party " + std::to_string(j));
+    for (size_t i = 0; i < m; ++i) out.K(j, i) = q[i];
+  }
+  for (uint32_t j = 0; j < n; ++j)
+    if (j != me) ++S.extensions[j];
+}
+
+}  // namespace pqc_mpc::ot

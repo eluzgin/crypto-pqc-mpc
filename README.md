@@ -19,11 +19,13 @@ transports them.
 | Corruption | malicious, up to n−1 parties, security with (selective) abort |
 | Online phase | 4 rounds per signing attempt, message-dependent only |
 | Offline phase | message-independent presignatures (GMW + authenticated garbling) |
-| Dependencies | none (Keccak/SHA-3/SHAKE and ML-DSA implemented in-tree) |
+| Preprocessing | dealer-free bits and AND triples: ML-KEM base OTs, KOS OT extension, WRK TinyOT |
+| Dependencies | none (Keccak/SHA-3/SHAKE, ML-DSA and ML-KEM implemented in-tree) |
 
-> **Status: research prototype.** The library has not been audited. Correlated
-> randomness currently comes from a trusted dealer (see [Security](#security-model-and-limitations)).
-> Do not use it to protect real assets yet.
+> **Status: research prototype.** The library has not been audited. Random bits
+> and AND triples can now be generated without a dealer, but edaBits still come
+> from one (see [Security](#security-model-and-limitations)). Do not use it to
+> protect real assets yet.
 
 ## Build
 
@@ -94,6 +96,29 @@ can be *rejected*, as in ML-DSA itself (about 4.3 attempts per signature for
 ML-DSA-44). On rejection, run another presign and online attempt. Each
 presignature is single-use.
 
+### Dealer-free preprocessing
+
+Random bits and AND triples can come from the parties themselves rather than
+from `TrustedDealer`:
+
+```cpp
+// Once per party set: post-quantum base OTs (ML-KEM). Persist setup->serialize().
+pre::SetupProtocol setup(n, me, {mldsa::Q, tmldsa::tparams(L).p});
+// ... drive it like any protocol, then:
+std::shared_ptr<ot::OtSetup> S = setup.setup();
+
+// Before signing: produce material (about 457k triples per ML-DSA-44 presign attempt).
+pre::PreprocessProtocol prep(S, /*bits=*/90000, /*triples=*/700000);
+// ... drive it, then hand the store to the threshold protocols:
+auto store = prep.result();                    // a CorrelatedRandomness
+store->set_fallback(edabit_provider);          // edaBits: not dealer-free yet
+tmldsa::PresignProtocol presign(key_share, store);
+```
+
+edaBits have no dealer-free protocol yet. Until they do, `set_fallback` must
+point at a provider that uses the same keys (`TrustedDealer::create_with_keys`),
+and that provider remains a trusted party.
+
 `examples/demo.cpp` (`build/pqc_mpc_demo 44 3 "message" outdir`) prints timings
 and writes `pk.der`, `msg.bin` and `sig.bin` for external verification.
 
@@ -118,6 +143,9 @@ Refresh, backup and BIP32 derivation have no counterpart yet (see the limitation
 include/pqc_mpc/
   keccak.h  random.h        SHA-3 / SHAKE, OS entropy, SHAKE PRG
   mldsa.h                   FIPS 204 ML-DSA (keygen/sign/verify + ring arithmetic)
+  mlkem.h                   FIPS 203 ML-KEM (for the base OTs)
+  ot.h                      ML-KEM base OT, KOS correlated OT extension, GF(2^lambda)
+  preprocess.h              dealer-free aBits, AND triples, preprocessed store
   shares.h                  authenticated Boolean (TinyOT) and arithmetic (BDOZ) shares
   dealer.h                  CorrelatedRandomness interface, TrustedDealer
   protocol.h                coroutine round engine, Message, run_local
@@ -130,14 +158,19 @@ docs/DESIGN.md              protocol walkthrough, mapping to the paper, security
 
 ## Security model and limitations
 
-1. **Correlated randomness / trusted dealer.** Protocols draw authenticated bits,
-   AND triples and edaBits from a `CorrelatedRandomness` provider (the paper's
-   F_Corr). The bundled `TrustedDealer` knows every party's MAC keys and could
-   learn the signing key. This is the setting of the paper's own evaluation, but
-   it is **not** dealer-free threshold security. A production deployment needs a
-   dealer-free provider, such as TinyOT triples from OT extension (Ferret/silent
-   OT) with **post-quantum base OTs** (for example ML-KEM based) plus edaBit
-   generation. It plugs in behind the same interface.
+1. **Correlated randomness: partly dealer-free.** Protocols draw authenticated
+   bits, AND triples and edaBits from a `CorrelatedRandomness` provider (the
+   paper's F_Corr).
+   * Bits and AND triples: `pre::PreprocessProtocol` generates them among the
+     parties, secure against n−1 malicious parties. It uses ML-KEM base OTs, KOS
+     OT extension and WRK leaky-AND triples with bucketing.
+   * edaBits (values shared both mod q or p and as bits): still dealer-supplied.
+     A dealer that issues edaBits knows the MAC keys and, through the edaBit that
+     masks y, can recover the signing key. This is not yet dealer-free threshold
+     security. Next step: arithmetic MACs by OT-based oblivious linear
+     evaluation, then edaBits following Escudero et al. (CRYPTO 2020).
+   * The bundled `TrustedDealer` (the paper's evaluation setting) stays as the
+     reference provider.
 2. **Proof scope.** The paper proves UC security against classical adversaries
    in the random-oracle model, under MSIS/MLWE. The MACs are
    information-theoretic. Garbling and openings are hash-based (SHAKE-256) with
@@ -153,7 +186,11 @@ docs/DESIGN.md              protocol walkthrough, mapping to the paper, security
 6. **Not yet ported from Unbound:** key-share refresh, backup and BIP32. Not
    constant-time throughout, especially the reference ML-DSA arithmetic and the
    garbled-circuit evaluation. Not audited.
-7. **Efficiency.** C_post matches the paper's AND counts exactly (18,431 /
+7. **Preprocessing cost.** Dealer-free triples cost about 520 bytes of traffic
+   each at n = 2. That comes to about 356 MB and 7 s per ML-DSA-44 presign
+   attempt on one machine (WRK-style, no silent OT). Silent OT (Ferret) and
+   newer triple protocols would cut this substantially.
+8. **Efficiency.** C_post matches the paper's AND counts exactly (18,431 /
    28,159 / 34,559). C_pre uses a generic divider for Decompose, 356 ANDs per
    low-bit coefficient against the paper's hand-optimized 229, so the offline
    phase is somewhat larger than reported.
