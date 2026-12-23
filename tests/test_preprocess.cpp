@@ -287,86 +287,159 @@ TEST_CASE(gmw_and_garbling_on_dealer_free_material) {
   REQUIRE(gc_out[0] == int(av[0] < bv[0]));
 }
 
-namespace {
-// Forwards to another provider and counts what is consumed.
-class Counting : public CorrelatedRandomness {
- public:
-  explicit Counting(std::shared_ptr<CorrelatedRandomness> in) : in_(std::move(in)) {}
-  uint32_t parties() const override { return in_->parties(); }
-  uint32_t party() const override { return in_->party(); }
-  const GlobalKeys& global_keys() const override { return in_->global_keys(); }
-  BoolShares random_bits(const std::string& l, size_t c) override {
-    bits += c;
-    return in_->random_bits(l, c);
+TEST_CASE(cope_authenticated_inputs) {
+  const uint32_t n = 3;
+  const std::vector<uint32_t> moduli = {mldsa::Q, 157};
+  auto setups = run_setup(n, moduli);
+  for (auto& s : setups) s = ot::OtSetup::deserialize(s->serialize());
+  const size_t L = 300;
+  for (uint32_t m : moduli) {
+    std::vector<std::vector<uint32_t>> in(n, std::vector<uint32_t>(L));
+    Prg prg;
+    for (auto& v : in)
+      for (auto& x : v) x = prg.uniform(m);
+    std::vector<std::vector<uint32_t>> opened(n);
+    run_fn(n, [&](uint32_t i, Protocol& P) -> Task<void> {
+      ArithShares a = co_await ot::auth_inputs(P, *setups[i], m, in[i]);
+      REQUIRE(a.theta == theta_for_modulus(m));
+      opened[i] = co_await open_to_all(P, setups[i]->gk, a);  // MAC-checked
+    });
+    for (size_t k = 0; k < L; ++k) {
+      uint64_t sum = 0;
+      for (uint32_t i = 0; i < n; ++i) sum += in[i][k];
+      REQUIRE(opened[0][k] == sum % m);
+    }
+    REQUIRE(opened[1] == opened[0] && opened[2] == opened[0]);
   }
-  void and_triples(const std::string& l, size_t c, BoolShares& a, BoolShares& b, BoolShares& cc) override {
-    triples += c;
-    in_->and_triples(l, c, a, b, cc);
-  }
-  void edabits(const std::string& l, uint32_t m, uint32_t nb, size_t c, ArithShares& v,
-               std::vector<BoolShares>& bs) override {
-    in_->edabits(l, m, nb, c, v, bs);
-  }
-  size_t bits = 0, triples = 0;
+}
 
- private:
-  std::shared_ptr<CorrelatedRandomness> in_;
-};
+namespace {
+std::vector<pre::EdaSpec> test_specs() {
+  return {{mldsa::Q, 23, 120}, {mldsa::Q, 18, 80}, {mldsa::Q, 3, 60}, {157, 8, 100}};
+}
 }  // namespace
 
-SLOW_TEST_CASE(threshold_mldsa_on_dealer_free_boolean_preprocessing) {
+TEST_CASE(dealer_free_edabits) {
+  for (uint32_t n : {2u, 3u}) {
+    auto setups = run_setup(n, {mldsa::Q, 157});
+    pre::Request req;
+    req.edabits = test_specs();
+    auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::unique_ptr<pre::PreprocessProtocol>> pp;
+    std::vector<Protocol*> ps;
+    for (auto& s : setups) {
+      pp.push_back(std::make_unique<pre::PreprocessProtocol>(s, req));
+      ps.push_back(pp.back().get());
+    }
+    const uint64_t bytes = run_local(ps);
+    std::printf("    n=%u: 360 edaBits in %.2fs, %.1f MB\n", n, since(t0), double(bytes) / 1e6);
+    std::vector<std::shared_ptr<pre::PreprocessedRandomness>> stores;
+    for (auto& p : pp) stores.push_back(pre::PreprocessedRandomness::deserialize(p->result()->serialize()));
+    for (auto& sp : req.edabits) {
+      REQUIRE(stores[0]->edabits_available(sp.modulus, sp.nbits) == sp.count);
+      std::vector<std::vector<uint32_t>> vals(n);
+      std::vector<std::vector<std::vector<uint8_t>>> bits(n);
+      run_fn(n, [&](uint32_t i, Protocol& P) -> Task<void> {
+        ArithShares v;
+        std::vector<BoolShares> b;
+        stores[i]->edabits("x", sp.modulus, sp.nbits, sp.count, v, b);
+        vals[i] = co_await open_to_all(P, stores[i]->global_keys(), v);
+        for (auto& bk : b) bits[i].push_back(co_await open_to_all(P, stores[i]->global_keys(), bk));
+      });
+      const uint64_t range = std::min<uint64_t>(sp.modulus, uint64_t(1) << sp.nbits);
+      uint64_t sum = 0;
+      for (size_t k = 0; k < sp.count; ++k) {
+        uint64_t r = 0;
+        for (uint32_t b = 0; b < sp.nbits; ++b) r |= uint64_t(bits[0][b][k]) << b;
+        REQUIRE(r < range);
+        REQUIRE(vals[0][k] == r);
+        sum += r;
+      }
+      const double mean = double(sum) / double(sp.count), expect = double(range - 1) / 2;
+      REQUIRE(std::abs(mean - expect) < 0.2 * double(range));
+      for (uint32_t i = 1; i < n; ++i) REQUIRE(vals[i] == vals[0]);
+    }
+  }
+}
+
+TEST_CASE(edabit_checks_catch_inconsistent_masks) {
+  const uint32_t n = 2;
+  for (int nb : {23, 3}) {  // the checker path and the small-range path
+    auto setups = run_setup(n, {mldsa::Q, 157});
+    pre::Request req;
+    req.edabits = test_specs();
+    pre::testing::faults() = {};
+    pre::testing::faults().party = 1;
+    pre::testing::faults().bad_mask_nbits = nb;
+    std::string what;
+    try {
+      std::vector<std::unique_ptr<pre::PreprocessProtocol>> pp;
+      std::vector<Protocol*> ps;
+      for (auto& s : setups) {
+        pp.push_back(std::make_unique<pre::PreprocessProtocol>(s, req));
+        ps.push_back(pp.back().get());
+      }
+      run_local(ps);
+    } catch (const Error& e) {
+      if (e.code() == ErrorCode::Abort) what = e.what();
+    }
+    pre::testing::faults() = {};
+    REQUIRE(what.find("edaBits: consistency check failed") != std::string::npos);
+  }
+}
+
+// Minutes and several GB per signing attempt: run with --heavy (ctest -L heavy).
+HEAVY_TEST_CASE(threshold_mldsa_fully_dealer_free) {
   const auto L = tmldsa::Level::ML_DSA_44;
   const uint32_t n = 2;
   const auto& tp = tmldsa::tparams(L);
 
-  // 1. Measure what keygen and one presign consume (with a dealer).
-  size_t kg_bits = 0, kg_tri = 0, ps_bits = 0, ps_tri = 0;
+  // 1. Size the preprocessing with a dry run against a dealer (counts only).
+  pre::Request kg_req, ps_req;
   {
     auto d = tmldsa::make_dealer(L, n);
-    std::vector<std::shared_ptr<Counting>> cnt;
+    std::vector<std::shared_ptr<pre::UsageRecorder>> rec;
     std::vector<std::unique_ptr<tmldsa::KeyGenProtocol>> kg;
     std::vector<Protocol*> ps;
     for (uint32_t i = 0; i < n; ++i) {
-      cnt.push_back(std::make_shared<Counting>(d->endpoint(i)));
-      kg.push_back(std::make_unique<tmldsa::KeyGenProtocol>(L, cnt.back()));
+      rec.push_back(std::make_shared<pre::UsageRecorder>(d->endpoint(i)));
+      kg.push_back(std::make_unique<tmldsa::KeyGenProtocol>(L, rec.back()));
       ps.push_back(kg.back().get());
     }
     run_local(ps);
-    kg_bits = cnt[0]->bits;
-    kg_tri = cnt[0]->triples;
+    kg_req = rec[0]->request(1.6);
     std::vector<std::unique_ptr<tmldsa::PresignProtocol>> pr;
     ps.clear();
     for (uint32_t i = 0; i < n; ++i) {
-      cnt[i]->bits = cnt[i]->triples = 0;
-      pr.push_back(std::make_unique<tmldsa::PresignProtocol>(kg[i]->key_share(), cnt[i]));
+      rec[i]->reset();
+      pr.push_back(std::make_unique<tmldsa::PresignProtocol>(kg[i]->key_share(), rec[i]));
       ps.push_back(pr.back().get());
     }
     run_local(ps);
-    ps_bits = cnt[0]->bits;
-    ps_tri = cnt[0]->triples;
-    std::printf("    consumption: keygen %zu bits / %zu triples, presign %zu bits / %zu triples\n", kg_bits, kg_tri,
-                ps_bits, ps_tri);
+    ps_req = rec[0]->request(1.6);
+    std::printf("    presign needs %zu bits, %zu triples, edaBits:", ps_req.bits, ps_req.triples);
+    for (auto& e : ps_req.edabits) std::printf(" %zu x (mod %u, %u bits)", e.count, e.modulus, e.nbits);
+    std::printf("\n");
   }
 
-  // 2. Dealer-free setup; edaBits still come from a dealer given the parties' keys.
-  auto t0 = std::chrono::steady_clock::now();
+  // 2. Dealer-free from here on: no TrustedDealer, no fallback.
   auto setups = run_setup(n, {mldsa::Q, tp.p});
-  std::vector<GlobalKeys> keys;
-  for (auto& s : setups) keys.push_back(s->gk);
-  auto eda = TrustedDealer::create_with_keys(keys);
-  std::printf("    base OT setup %.2fs\n", since(t0));
-
-  auto stores_for = [&](size_t bits, size_t tri) {
+  auto prep = [&](const pre::Request& r) {
     auto t1 = std::chrono::steady_clock::now();
-    uint64_t bytes = 0;
-    auto st = run_preprocess(setups, bits, tri, size_t(1) << 16, &bytes);
-    std::printf("    preprocessing %zu triples: %.2fs, %.0f MB\n", tri, since(t1), double(bytes) / 1e6);
-    for (uint32_t i = 0; i < n; ++i) st[i]->set_fallback(eda->endpoint(i));
-    return st;
+    std::vector<std::unique_ptr<pre::PreprocessProtocol>> pp;
+    std::vector<Protocol*> ps;
+    for (auto& s : setups) {
+      pp.push_back(std::make_unique<pre::PreprocessProtocol>(s, r));
+      ps.push_back(pp.back().get());
+    }
+    const uint64_t bytes = run_local(ps);
+    std::printf("    preprocessing: %.1fs, %.0f MB\n", since(t1), double(bytes) / 1e6);
+    std::vector<std::shared_ptr<pre::PreprocessedRandomness>> out;
+    for (auto& p : pp) out.push_back(p->result());
+    return out;
   };
 
-  // 3. Keygen on dealer-free Boolean material (2x margin for rejection sampling).
-  auto kst = stores_for(2 * kg_bits + 64, 2 * kg_tri + 1024);
+  auto kst = prep(kg_req);
   std::vector<std::unique_ptr<tmldsa::KeyGenProtocol>> kg;
   std::vector<Protocol*> ps;
   for (uint32_t i = 0; i < n; ++i) {
@@ -374,14 +447,13 @@ SLOW_TEST_CASE(threshold_mldsa_on_dealer_free_boolean_preprocessing) {
     ps.push_back(kg.back().get());
   }
   run_local(ps);
-  auto pk = kg[0]->key_share()->pk;
+  const Bytes pk = kg[0]->key_share()->pk;
 
-  // 4. Presign + online until an attempt signs.
-  const Bytes msg = {'d', 'e', 'a', 'l', 'e', 'r', '-', 'f', 'r', 'e', 'e'};
+  const Bytes msg = {'n', 'o', ' ', 'd', 'e', 'a', 'l', 'e', 'r'};
   Bytes sig;
   for (int attempt = 1; sig.empty(); ++attempt) {
     REQUIRE(attempt <= 40);
-    auto st = stores_for(ps_bits + ps_bits / 2 + 64, ps_tri + ps_tri / 2 + 1024);
+    auto st = prep(ps_req);
     std::vector<std::unique_ptr<tmldsa::PresignProtocol>> pr;
     ps.clear();
     for (uint32_t i = 0; i < n; ++i) {
@@ -396,9 +468,9 @@ SLOW_TEST_CASE(threshold_mldsa_on_dealer_free_boolean_preprocessing) {
       ps.push_back(on.back().get());
     }
     run_local(ps);
-    std::printf("    attempt %d: %s\n", attempt,
-                on[0]->outcome() == tmldsa::AttemptOutcome::Signed ? "signed" : "rejected");
-    if (on[0]->outcome() == tmldsa::AttemptOutcome::Signed) sig = on[0]->signature();
+    const bool ok = on[0]->outcome() == tmldsa::AttemptOutcome::Signed;
+    std::printf("    attempt %d: %s\n", attempt, ok ? "signed" : "rejected");
+    if (ok) sig = on[0]->signature();
   }
   REQUIRE(mldsa::verify(L, pk, msg.data(), msg.size(), sig));
 }

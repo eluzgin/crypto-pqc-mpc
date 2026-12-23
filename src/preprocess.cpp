@@ -1,6 +1,7 @@
 #include "pqc_mpc/preprocess.h"
 
 #include <cmath>
+#include <algorithm>
 #include <numeric>
 
 #include "pqc_mpc/keccak.h"
@@ -40,7 +41,7 @@ Bytes bits_digest(const std::vector<uint8_t>& v) {
 }
 
 std::vector<Block> expand_blocks(const Bytes& seed, const char* tag, size_t count) {
-  Shake128 x;
+  TurboShake128 x;
   x.absorb_str("pqc_mpc/pre/expand/").absorb_str(tag).absorb(seed);
   std::vector<Block> v(count);
   x.squeeze(v.data(), count * kBlockBytes);
@@ -124,7 +125,7 @@ Task<BoolShares> abits(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_t cou
   const Bytes seed = co_await coin_toss(P, sid, "abits/" + std::to_string(call));
   std::vector<uint64_t> sel(count);
   {
-    Shake128 xof;
+    TurboShake128 xof;
     xof.absorb_str("pqc_mpc/pre/abit-sel/").absorb(seed);
     xof.squeeze(sel.data(), count * 8);
   }
@@ -294,6 +295,243 @@ Task<void> and_triples(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_t L, 
     }
 }
 
+
+// ------------------------------------------------------------------ edaBits
+
+namespace {
+
+// Party `owner`'s private bits as a sharing in which every other party holds 0.
+BoolShares private_view(const BoolShares& sh, uint32_t owner) {
+  BoolShares r(sh.n, sh.me, sh.size);
+  if (sh.me == owner) {
+    r.bit = sh.bit;
+    for (uint32_t j = 0; j < sh.n; ++j)
+      if (j != owner)
+        for (size_t i = 0; i < sh.size; ++i) r.M(j, i) = sh.M(j, i);
+  } else {
+    for (size_t i = 0; i < sh.size; ++i) r.K(owner, i) = sh.K(owner, i);
+  }
+  return r;
+}
+
+std::vector<BoolShares> split(const BoolShares& sh, size_t width, size_t L) {
+  std::vector<BoolShares> v;
+  for (size_t k = 0; k < width; ++k) v.push_back(sh.slice(k * L, L));
+  return v;
+}
+
+std::vector<BoolShares> gather_all(const std::vector<BoolShares>& bits, const std::vector<size_t>& idx) {
+  std::vector<BoolShares> v;
+  for (auto& b : bits) v.push_back(b.gather(idx));
+  return v;
+}
+
+std::vector<BoolShares> slice_all(const std::vector<BoolShares>& bits, size_t start, size_t count) {
+  std::vector<BoolShares> v;
+  for (auto& b : bits) v.push_back(b.slice(start, count));
+  return v;
+}
+
+struct EdaCtx {
+  Protocol& P;
+  ot::OtSetup& S;
+  Bytes sid;
+  PreprocessedRandomness work;
+  uint64_t counter = 0;
+  Bytes tag(const std::string& t) { return tagged(sid, t + "/" + std::to_string(counter++)); }
+};
+
+Task<void> ensure_triples(EdaCtx& c, size_t need) {
+  while (c.work.triples_available() < need) {
+    // Larger batches need smaller buckets; leftovers stay in the work store.
+    size_t L = std::min<size_t>(need - c.work.triples_available(), size_t(1) << 17);
+    L = std::max<size_t>(L, size_t(1) << 15);
+    BoolShares a, b, t;
+    co_await and_triples(c.P, c.S, c.tag("triples"), L, a, b, t);
+    c.work.add_triples(a, b, t);
+  }
+}
+
+Task<std::vector<BoolShares>> random_xor_bits(EdaCtx& c, size_t width, size_t L) {
+  BoolShares sh = co_await abits(c.P, c.S, c.tag("rbits"), width * L);
+  co_return split(sh, width, L);
+}
+
+// Evaluates `circ` on L instances in GMW and opens all outputs (output k of
+// instance i at k*L + i).
+Task<std::vector<uint8_t>> eval_open(EdaCtx& c, const Circuit& circ, std::vector<BoolShares> in, size_t L) {
+  co_await ensure_triples(c, circ.and_count() * L);
+  auto outs = co_await gmw_eval(c.P, c.work, "eda", circ, std::move(in), {}, L);
+  std::vector<const BoolShares*> parts;
+  for (auto& o : outs) parts.push_back(&o);
+  co_return co_await open_to_all(c.P, c.S.gk, BoolShares::concat(parts));
+}
+
+std::vector<uint8_t> zeros(size_t L) { return std::vector<uint8_t>(L, 0); }
+
+std::vector<BoolShares> pad_bits(EdaCtx& c, std::vector<BoolShares> v, size_t width, size_t L) {
+  while (v.size() < width) v.push_back(BoolShares::from_public(c.P.parties(), c.P.party(), zeros(L), c.S.gk.delta));
+  return v;
+}
+
+// Uniform values in [0, m) as XOR-shared bits (rejection sampling in GMW;
+// only the accept bits are opened).
+Task<std::vector<BoolShares>> full_range_bits(EdaCtx& c, uint32_t m, size_t count) {
+  const uint32_t km = ot::bit_length(m - 1);
+  Builder bd;
+  auto r = bd.secrets(km);
+  bd.output(bd.NOT(bd.geq_const(r, m)));
+  const Circuit circ = bd.finish();
+  std::vector<std::vector<BoolShares>> parts;
+  size_t have = 0;
+  for (int attempt = 0; have < count; ++attempt) {
+    check(attempt < 32, ErrorCode::Crypto, "edaBits: rejection sampling did not converge");
+    const size_t need = count - have;
+    const size_t draw = size_t(double(need) * double(uint64_t(1) << km) / double(m) * 1.1) + 64;
+    auto rb = co_await random_xor_bits(c, km, draw);
+    auto ok = co_await eval_open(c, circ, rb, draw);
+    std::vector<size_t> idx;
+    for (size_t i = 0; i < draw && idx.size() < need; ++i)
+      if (ok[i]) idx.push_back(i);
+    parts.push_back(gather_all(rb, idx));
+    have += idx.size();
+  }
+  std::vector<BoolShares> out;
+  for (uint32_t k = 0; k < km; ++k) {
+    std::vector<const BoolShares*> ps;
+    for (auto& p : parts) ps.push_back(&p[k]);
+    out.push_back(BoolShares::concat(ps));
+  }
+  co_return out;
+}
+
+// Moves XOR-shared r (nb bits, L instances) into Z_m: open v = r + sum_j s_j
+// for private masks s_j authenticated in both domains; <r> = v - sum_j <s_j>.
+Task<ArithShares> convert(EdaCtx& c, uint32_t m, uint32_t nb, const std::vector<BoolShares>& rbits, size_t L) {
+  const uint32_t n = c.P.parties();
+  const uint32_t Wd = nb + kRhoBits;
+  const uint32_t outw = Wd + ot::bit_length(n);
+  check(Wd <= 64, ErrorCode::BadArg, "edaBits: width too large");
+  BoolShares sh = co_await abits(c.P, c.S, c.tag("masks"), size_t(Wd) * L);
+  std::vector<uint32_t> mine(L);
+  for (size_t i = 0; i < L; ++i) {
+    uint64_t acc = 0;
+    for (int k = int(Wd) - 1; k >= 0; --k) acc = (2 * acc + sh.bit[size_t(k) * L + i]) % m;
+    mine[i] = uint32_t(acc);
+  }
+  if (testing::faults().party == int(c.P.party()) && testing::faults().bad_mask_nbits == int(nb))
+    for (auto& x : mine) x = (x + 1) % m;
+  ArithShares masks = co_await ot::auth_inputs(c.P, c.S, m, mine);
+
+  Builder bd;
+  auto r = bd.secrets(nb);
+  auto acc = Builder::resize(r, outw);
+  for (uint32_t j = 0; j < n; ++j) acc = bd.add(acc, bd.secrets(Wd), outw);
+  bd.output(acc);
+  const Circuit circ = bd.finish();
+  std::vector<BoolShares> in = rbits;
+  for (uint32_t j = 0; j < n; ++j)
+    for (uint32_t k = 0; k < Wd; ++k) in.push_back(private_view(sh.slice(size_t(k) * L, L), j));
+  auto vb = co_await eval_open(c, circ, std::move(in), L);
+  std::vector<uint32_t> v(L);
+  for (size_t i = 0; i < L; ++i) {
+    uint64_t a = 0;
+    for (int k = int(outw) - 1; k >= 0; --k) a = (2 * a + vb[size_t(k) * L + i]) % m;
+    v[i] = uint32_t(a);
+  }
+  masks.negate();
+  masks.add_public(v, c.S.gk.alpha(m));
+  co_return masks;
+}
+
+// Opens (a + b) mod m in both domains and aborts on any mismatch.
+Task<void> check_pairs(EdaCtx& c, uint32_t m, std::vector<BoolShares> abits_, const ArithShares& a,
+                       std::vector<BoolShares> bbits, const ArithShares& b) {
+  const uint32_t km = ot::bit_length(m - 1);
+  const size_t L = a.size;
+  Builder bd;
+  auto x = bd.secrets(km), y = bd.secrets(km);
+  auto sum = bd.add(x, y, km + 1);
+  auto ge = bd.geq_const(sum, m);
+  auto red = bd.mux(ge, bd.sub(sum, Builder::constant(m, km + 1), km + 1), sum);
+  bd.output(Builder::resize(red, km));
+  const Circuit circ = bd.finish();
+  std::vector<BoolShares> in = pad_bits(c, std::move(abits_), km, L);
+  for (auto& bb : pad_bits(c, std::move(bbits), km, L)) in.push_back(std::move(bb));
+  auto vb = co_await eval_open(c, circ, std::move(in), L);
+  ArithShares s = a;
+  s += b;
+  auto va = co_await open_to_all(c.P, c.S.gk, s);
+  for (size_t i = 0; i < L; ++i) {
+    uint32_t w = 0;
+    for (uint32_t k = 0; k < km; ++k) w |= uint32_t(vb[size_t(k) * L + i]) << k;
+    if (w != va[i]) fail(ErrorCode::Abort, "edaBits: consistency check failed (Boolean and arithmetic values differ)");
+  }
+}
+
+// N full-range edaBits mod m, verified by bucketing.
+Task<void> verified_checkers(EdaCtx& c, uint32_t m, size_t N, std::vector<BoolShares>& bits, ArithShares& value) {
+  const uint32_t km = ot::bit_length(m - 1);
+  const uint32_t B = bucket_size(N);
+  const size_t total = size_t(B) * N;
+  auto g = co_await full_range_bits(c, m, total);
+  ArithShares G = co_await convert(c, m, km, g, total);
+  const Bytes seed = co_await coin_toss(c.P, c.sid, "eda-bucket/" + std::to_string(c.counter++));
+  std::vector<size_t> idx(total);
+  std::iota(idx.begin(), idx.end(), size_t(0));
+  Prg prg(seed.data());
+  for (size_t i = total - 1; i > 0; --i) std::swap(idx[i], idx[prg.uniform(uint32_t(i + 1))]);
+  std::vector<size_t> first(N), rep, other;
+  for (size_t k = 0; k < N; ++k) {
+    first[k] = idx[k * B];
+    for (uint32_t j = 1; j < B; ++j) {
+      rep.push_back(first[k]);
+      other.push_back(idx[k * B + j]);
+    }
+  }
+  co_await check_pairs(c, m, gather_all(g, rep), G.gather(rep), gather_all(g, other), G.gather(other));
+  bits = gather_all(g, first);
+  value = G.gather(first);
+}
+
+}  // namespace
+
+Task<void> make_edabits(Protocol& P, ot::OtSetup& S, const Bytes& sid, const std::vector<EdaSpec>& specs,
+                        PreprocessedRandomness& out) {
+  EdaCtx c{P, S, sid, PreprocessedRandomness(P.parties(), P.party(), S.gk)};
+  std::vector<uint32_t> moduli;
+  for (auto& sp : specs) {
+    check(sp.modulus >= 3 && sp.nbits >= 1 && sp.nbits <= 32, ErrorCode::BadArg, "edaBits: bad spec");
+    if (std::find(moduli.begin(), moduli.end(), sp.modulus) == moduli.end()) moduli.push_back(sp.modulus);
+  }
+  for (uint32_t m : moduli) {
+    const uint32_t km = ot::bit_length(m - 1);
+    auto is_full = [&](const EdaSpec& sp) { return (uint64_t(1) << sp.nbits) >= m; };
+    size_t N = 0;
+    for (auto& sp : specs)
+      if (sp.modulus == m) N += sp.count;
+    if (N == 0) continue;
+    std::vector<BoolShares> cb;
+    ArithShares cv;
+    co_await verified_checkers(c, m, N, cb, cv);
+    size_t off = 0;
+    for (auto& sp : specs) {
+      if (sp.modulus != m || sp.count == 0) continue;
+      if (is_full(sp)) {
+        auto bits = pad_bits(c, slice_all(cb, off, sp.count), sp.nbits, sp.count);
+        out.add_edabits(m, sp.nbits, cv.slice(off, sp.count), bits);
+      } else {
+        auto x = co_await random_xor_bits(c, sp.nbits, sp.count);
+        ArithShares X = co_await convert(c, m, sp.nbits, x, sp.count);
+        co_await check_pairs(c, m, x, X, slice_all(cb, off, sp.count), cv.slice(off, sp.count));
+        out.add_edabits(m, sp.nbits, X, x);
+      }
+      off += sp.count;
+    }
+    (void)km;
+  }
+}
+
 // ------------------------------------------------------------------ store
 
 PreprocessedRandomness::PreprocessedRandomness(uint32_t n, uint32_t me, GlobalKeys gk)
@@ -319,11 +557,48 @@ void PreprocessedRandomness::and_triples(const std::string& label, size_t count,
   tri_off_ += count;
 }
 
+PreprocessedRandomness::EdaPool* PreprocessedRandomness::pool(uint32_t modulus, uint32_t nbits) {
+  for (auto& p : eda_)
+    if (p.modulus == modulus && p.nbits == nbits) return &p;
+  return nullptr;
+}
+
+size_t PreprocessedRandomness::edabits_available(uint32_t modulus, uint32_t nbits) const {
+  for (auto& p : eda_)
+    if (p.modulus == modulus && p.nbits == nbits) return p.value.size - p.off;
+  return 0;
+}
+
+void PreprocessedRandomness::add_edabits(uint32_t modulus, uint32_t nbits, const ArithShares& v,
+                                         const std::vector<BoolShares>& bits) {
+  check(bits.size() == nbits && v.mod == modulus, ErrorCode::BadArg, "preprocessing: edaBit shape mismatch");
+  for (auto& b : bits) check(b.size == v.size, ErrorCode::BadArg, "preprocessing: edaBit size mismatch");
+  EdaPool* p = pool(modulus, nbits);
+  if (!p) {
+    eda_.push_back(EdaPool{modulus, nbits, v, bits, 0});
+    return;
+  }
+  p->value.append(v);
+  for (uint32_t k = 0; k < nbits; ++k) p->bits[k].append(bits[k]);
+}
+
 void PreprocessedRandomness::edabits(const std::string& label, uint32_t modulus, uint32_t nbits, size_t count,
                                      ArithShares& value, std::vector<BoolShares>& bits) {
+  if (EdaPool* p = pool(modulus, nbits)) {
+    const size_t avail = p->value.size - p->off;
+    if (avail < count)
+      fail(ErrorCode::State, "preprocessing: out of edaBits (mod " + std::to_string(modulus) + ", " +
+                                 std::to_string(nbits) + " bits) for '" + label + "' (need " + std::to_string(count) +
+                                 ", have " + std::to_string(avail) + ")");
+    value = p->value.slice(p->off, count);
+    bits = slice_all(p->bits, p->off, count);
+    p->off += count;
+    return;
+  }
   if (!fallback_)
     fail(ErrorCode::State, "preprocessing: edaBits ('" + label +
-                               "') need the arithmetic layer, which is not dealer-free yet; set a fallback provider");
+                               "', mod " + std::to_string(modulus) + ", " + std::to_string(nbits) +
+                               " bits) were not preprocessed and no fallback provider is set");
   fallback_->edabits(label, modulus, nbits, count, value, bits);
 }
 
@@ -339,7 +614,7 @@ void PreprocessedRandomness::add_triples(const BoolShares& a, const BoolShares& 
 Bytes PreprocessedRandomness::serialize() const {
   Writer w;
   w.raw("PQPR", 4);
-  w.u32(1);
+  w.u32(2);
   w.u32(n_);
   w.u32(me_);
   gk_.serialize(w);
@@ -347,13 +622,21 @@ Bytes PreprocessedRandomness::serialize() const {
   ta_.slice(tri_off_, triples_available()).serialize(w);
   tb_.slice(tri_off_, triples_available()).serialize(w);
   tc_.slice(tri_off_, triples_available()).serialize(w);
+  w.u32(uint32_t(eda_.size()));
+  for (auto& p : eda_) {
+    const size_t avail = p.value.size - p.off;
+    w.u32(p.modulus);
+    w.u32(p.nbits);
+    p.value.slice(p.off, avail).serialize(w);
+    for (auto& b : p.bits) b.slice(p.off, avail).serialize(w);
+  }
   return w.take();
 }
 
 std::shared_ptr<PreprocessedRandomness> PreprocessedRandomness::deserialize(const Bytes& b) {
   Reader r(b);
   check(std::memcmp(r.ptr(4), "PQPR", 4) == 0, ErrorCode::Format, "preprocessing: bad magic");
-  check(r.u32() == 1, ErrorCode::Format, "preprocessing: unsupported version");
+  check(r.u32() == 2, ErrorCode::Format, "preprocessing: unsupported version");
   const uint32_t n = r.u32(), me = r.u32();
   check(n >= 2 && me < n, ErrorCode::Format, "preprocessing: bad party indices");
   auto s = std::make_shared<PreprocessedRandomness>(n, me, GlobalKeys::deserialize(r));
@@ -361,11 +644,58 @@ std::shared_ptr<PreprocessedRandomness> PreprocessedRandomness::deserialize(cons
   s->ta_ = BoolShares::deserialize(r);
   s->tb_ = BoolShares::deserialize(r);
   s->tc_ = BoolShares::deserialize(r);
+  const uint32_t np = r.u32();
+  check(np <= 64, ErrorCode::Format, "preprocessing: too many edaBit pools");
+  for (uint32_t k = 0; k < np; ++k) {
+    const uint32_t m = r.u32(), nb = r.u32();
+    check(m >= 3 && nb >= 1 && nb <= 32, ErrorCode::Format, "preprocessing: bad edaBit pool");
+    ArithShares v = ArithShares::deserialize(r);
+    std::vector<BoolShares> bits;
+    for (uint32_t k2 = 0; k2 < nb; ++k2) bits.push_back(BoolShares::deserialize(r));
+    check(v.n == n && v.me == me && v.mod == m && v.theta == s->gk_.alpha(m).size(), ErrorCode::Format,
+          "preprocessing: edaBit pool parameters");
+    for (auto& bb : bits)
+      check(bb.n == n && bb.me == me && bb.size == v.size, ErrorCode::Format, "preprocessing: edaBit bits");
+    s->add_edabits(m, nb, v, bits);
+  }
   r.expect_done();
   for (const BoolShares* x : {&s->bits_, &s->ta_, &s->tb_, &s->tc_})
     check(x->n == n && x->me == me, ErrorCode::Format, "preprocessing: share parties mismatch");
   check(s->ta_.size == s->tb_.size && s->tb_.size == s->tc_.size, ErrorCode::Format, "preprocessing: triple sizes");
   return s;
+}
+
+// ------------------------------------------------------------------ recorder
+
+BoolShares UsageRecorder::random_bits(const std::string& label, size_t count) {
+  used_.bits += count;
+  return in_->random_bits(label, count);
+}
+
+void UsageRecorder::and_triples(const std::string& label, size_t count, BoolShares& a, BoolShares& b, BoolShares& c) {
+  used_.triples += count;
+  in_->and_triples(label, count, a, b, c);
+}
+
+void UsageRecorder::edabits(const std::string& label, uint32_t modulus, uint32_t nbits, size_t count,
+                            ArithShares& value, std::vector<BoolShares>& bits) {
+  bool found = false;
+  for (auto& e : used_.edabits)
+    if (e.modulus == modulus && e.nbits == nbits) {
+      e.count += count;
+      found = true;
+    }
+  if (!found) used_.edabits.push_back({modulus, nbits, count});
+  in_->edabits(label, modulus, nbits, count, value, bits);
+}
+
+Request UsageRecorder::request(double margin) const {
+  Request r = used_;
+  auto scale = [&](size_t v, size_t slack) { return v ? size_t(std::ceil(double(v) * margin)) + slack : 0; };
+  r.bits = scale(r.bits, 64);
+  r.triples = scale(r.triples, 1024);
+  for (auto& e : r.edabits) e.count = scale(e.count, 64);
+  return r;
 }
 
 // ------------------------------------------------------------------ protocols
@@ -380,11 +710,13 @@ std::shared_ptr<ot::OtSetup> SetupProtocol::setup() const {
 
 Task<void> SetupProtocol::body() { setup_ = co_await ot::base_ot_setup(*this, moduli_); }
 
-PreprocessProtocol::PreprocessProtocol(std::shared_ptr<ot::OtSetup> setup, size_t bits, size_t triples, size_t chunk)
-    : Protocol(setup->n, setup->me, kPreprocessCode), setup_(std::move(setup)), bits_(bits), triples_(triples),
-      chunk_(chunk) {
-  check(chunk_ >= 1, ErrorCode::BadArg, "preprocess: chunk must be positive");
+PreprocessProtocol::PreprocessProtocol(std::shared_ptr<ot::OtSetup> setup, Request request)
+    : Protocol(setup->n, setup->me, kPreprocessCode), setup_(std::move(setup)), req_(std::move(request)) {
+  check(req_.chunk >= 1, ErrorCode::BadArg, "preprocess: chunk must be positive");
 }
+
+PreprocessProtocol::PreprocessProtocol(std::shared_ptr<ot::OtSetup> setup, size_t bits, size_t triples, size_t chunk)
+    : PreprocessProtocol(std::move(setup), Request{bits, triples, {}, chunk}) {}
 
 std::shared_ptr<PreprocessedRandomness> PreprocessProtocol::result() const {
   check(finished() && out_, ErrorCode::State, "preprocess: protocol not finished");
@@ -394,15 +726,16 @@ std::shared_ptr<PreprocessedRandomness> PreprocessProtocol::result() const {
 Task<void> PreprocessProtocol::body() {
   const Bytes sid = co_await agree_session_id(*this, "preprocess");
   auto out = std::make_shared<PreprocessedRandomness>(parties(), party(), setup_->gk);
-  if (bits_) out->add_bits(co_await abits(*this, *setup_, tagged(sid, "bits"), bits_));
-  size_t remaining = triples_;
+  if (req_.bits) out->add_bits(co_await abits(*this, *setup_, tagged(sid, "bits"), req_.bits));
+  size_t remaining = req_.triples;
   for (uint64_t k = 0; remaining; ++k) {
-    const size_t L = std::min(chunk_, remaining);
+    const size_t L = std::min(req_.chunk, remaining);
     BoolShares a, b, c;
     co_await and_triples(*this, *setup_, tagged(sid, "triples/" + std::to_string(k)), L, a, b, c);
     out->add_triples(a, b, c);
     remaining -= L;
   }
+  if (!req_.edabits.empty()) co_await make_edabits(*this, *setup_, tagged(sid, "edabits"), req_.edabits, *out);
   out_ = std::move(out);
 }
 
