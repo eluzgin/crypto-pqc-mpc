@@ -67,12 +67,23 @@ class OtSetup {
   std::vector<std::vector<Seed>> recv_seed0, recv_seed1;  // I am COT receiver from peer
   std::vector<uint64_t> extensions;  // extension calls run with each peer
 
+  // Arithmetic MACs (COPE): per modulus m, theta * kbits base OTs per peer in
+  // which the key holder's choice bits are the bits of its alpha_t keys.
+  struct ArithOt {
+    uint32_t modulus = 0, theta = 0, kbits = 0;
+    std::vector<std::vector<Seed>> chooser;       // [peer][t*kbits + c]: I hold peer's MAC keys
+    std::vector<std::vector<Seed>> prov0, prov1;  // [peer][col]: I authenticate my inputs to peer
+  };
+  std::vector<ArithOt> arith;
+  std::vector<uint64_t> arith_calls;  // COPE calls run with each peer
+  const ArithOt& arith_for(uint32_t modulus) const;
+
   Bytes serialize() const;
   static std::shared_ptr<OtSetup> deserialize(const Bytes& b);
 };
 
 // Runs the base OTs with every peer (3 rounds). `moduli` lists the prime fields
-// whose arithmetic MAC keys alpha should be sampled (for later layers).
+// whose arithmetic MAC keys alpha are sampled; their base OTs are run too.
 Task<std::shared_ptr<OtSetup>> base_ot_setup(Protocol& P, const std::vector<uint32_t>& moduli);
 
 // Extends correlated OTs with every peer at once, using the same choice bits
@@ -82,5 +93,15 @@ Task<std::shared_ptr<OtSetup>> base_ot_setup(Protocol& P, const std::vector<uint
 // Consistency of the choice bits across peers is NOT checked here (see
 // preprocess.h, which does).
 Task<void> cot_extend_all(Protocol& P, OtSetup& S, const std::vector<uint8_t>& choice, BoolShares& out);
+
+// Authenticated inputs mod m (MASCOT-style COPE, 1 round): every party inputs
+// a vector of the same length; returns the BDOZ sharing of the sum over parties
+// of the inputs, with MACs under every party's alpha keys. A party that
+// deviates can at most guess bits of a peer's alpha, at the cost of being
+// caught (ErrorCode::Abort) at the next MAC-checked opening.
+Task<ArithShares> auth_inputs(Protocol& P, OtSetup& S, uint32_t modulus, const std::vector<uint32_t>& mine);
+
+// Bits needed for values in [0, m).
+uint32_t bit_length(uint64_t v);
 
 }  // namespace pqc_mpc::ot

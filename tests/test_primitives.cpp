@@ -2,6 +2,12 @@
 
 using namespace pqc_mpc;
 
+TEST_CASE(turboshake128_vector) {
+  // RFC 9861, TurboSHAKE128(M = empty, D = 0x1F), first 32 bytes.
+  TurboShake128 x;
+  REQUIRE(to_hex(x.squeeze(32)) == "1e415f1c5983aff2169217277d17bb538cd945a397ddec541f1ce41af2c1b74c");
+}
+
 TEST_CASE(keccak_vectors) {
   REQUIRE(to_hex(sha3_256("", 0)) == "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a");
   REQUIRE(to_hex(sha3_256("abc", 3)) == "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532");

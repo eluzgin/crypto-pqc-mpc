@@ -12,12 +12,12 @@ namespace t {
 
 struct Case {
   const char* name;
-  bool slow;
+  int kind;  // 0 fast, 1 slow, 2 heavy (run only with --heavy or by name)
   std::function<void()> fn;
 };
 std::vector<Case>& registry();
 struct Reg {
-  Reg(const char* name, bool slow, std::function<void()> fn) { registry().push_back({name, slow, std::move(fn)}); }
+  Reg(const char* name, int kind, std::function<void()> fn) { registry().push_back({name, kind, std::move(fn)}); }
 };
 struct Failure {
   std::string msg;
@@ -27,11 +27,15 @@ struct Failure {
 #define T_CAT(a, b) T_CAT2(a, b)
 #define TEST_CASE(name) \
   static void T_CAT(test_, name)(); \
-  static t::Reg T_CAT(reg_, name)(#name, false, T_CAT(test_, name)); \
+  static t::Reg T_CAT(reg_, name)(#name, 0, T_CAT(test_, name)); \
   static void T_CAT(test_, name)()
 #define SLOW_TEST_CASE(name) \
   static void T_CAT(test_, name)(); \
-  static t::Reg T_CAT(reg_, name)(#name, true, T_CAT(test_, name)); \
+  static t::Reg T_CAT(reg_, name)(#name, 1, T_CAT(test_, name)); \
+  static void T_CAT(test_, name)()
+#define HEAVY_TEST_CASE(name) \
+  static void T_CAT(test_, name)(); \
+  static t::Reg T_CAT(reg_, name)(#name, 2, T_CAT(test_, name)); \
   static void T_CAT(test_, name)()
 #define REQUIRE(cond)                                                                                  \
   do {                                                                                                 \

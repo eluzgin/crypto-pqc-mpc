@@ -57,6 +57,13 @@ if(PQMPC_BUILD_TESTS)
   add_test(NAME unit_fast COMMAND pqc_mpc_tests --fast)
   add_test(NAME threshold_mldsa COMMAND pqc_mpc_tests --slow)
   set_tests_properties(threshold_mldsa PROPERTIES TIMEOUT 3600)
+  # Fully dealer-free keygen and signing: minutes and GBs per attempt.
+  # Opt-in: configure with -DPQMPC_HEAVY_TESTS=ON (or run pqc_mpc_tests --heavy).
+  option(PQMPC_HEAVY_TESTS "Register the fully dealer-free signing test with ctest" OFF)
+  if(PQMPC_HEAVY_TESTS)
+    add_test(NAME dealer_free_signing COMMAND pqc_mpc_tests --heavy)
+    set_tests_properties(dealer_free_signing PROPERTIES TIMEOUT 7200 LABELS heavy)
+  endif()
 
   find_program(OPENSSL_BIN openssl
     HINTS /opt/homebrew/opt/openssl@3.6/bin /opt/homebrew/opt/openssl@3.5/bin /opt/homebrew/opt/openssl@3/bin

@@ -6,11 +6,15 @@
 namespace pqc_mpc {
 
 void keccak_f1600(uint64_t st[25]);
+// Keccak-p[1600, rounds]: the last `rounds` rounds of Keccak-f[1600].
+void keccak_p1600(uint64_t st[25], int rounds);
 
 // Incremental sponge. Absorb, then squeeze (absorbing after squeezing is an error).
 class Keccak {
  public:
-  Keccak(size_t rate_bytes, uint8_t domain) : rate_(rate_bytes), dom_(domain) { reset(); }
+  Keccak(size_t rate_bytes, uint8_t domain, int rounds = 24) : rate_(rate_bytes), dom_(domain), rounds_(rounds) {
+    reset();
+  }
   void reset();
   Keccak& absorb(const void* data, size_t len);
   Keccak& absorb(const Bytes& b) { return absorb(b.data(), b.size()); }
@@ -30,6 +34,7 @@ class Keccak {
   size_t rate_;
   size_t pos_;
   uint8_t dom_;
+  int rounds_;
   bool squeezing_;
 };
 
@@ -38,6 +43,11 @@ struct Shake128 : Keccak {
 };
 struct Shake256 : Keccak {
   Shake256() : Keccak(136, 0x1F) {}
+};
+// TurboSHAKE128 (RFC 9861): Keccak-p[1600, 12] sponge, rate 168, domain byte D.
+// Used only for high-volume internal PRGs and hashing in the OT layer.
+struct TurboShake128 : Keccak {
+  explicit TurboShake128(uint8_t D = 0x1F) : Keccak(168, D, 12) {}
 };
 struct Sha3_256 : Keccak {
   Sha3_256() : Keccak(136, 0x06) {}

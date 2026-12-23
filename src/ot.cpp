@@ -98,7 +98,7 @@ CrHash::CrHash(const Bytes& sid, uint32_t domain) : domain_(domain) {
 }
 
 void CrHash::operator()(uint64_t tweak, const Block& x, Block& out, uint8_t& bit) const {
-  // SHAKE128(x || key || tweak || domain), one permutation.
+  // TurboSHAKE128(x || key || tweak || domain): one Keccak-p[1600, 12] call.
   uint64_t st[25] = {};
   constexpr size_t W = kBlockWords;
   for (size_t i = 0; i < W; ++i) st[i] = x.w[i];
@@ -106,7 +106,7 @@ void CrHash::operator()(uint64_t tweak, const Block& x, Block& out, uint8_t& bit
   st[W + 4] = tweak;
   st[W + 5] = uint64_t(domain_) | (uint64_t(0x1F) << 32);
   st[20] ^= uint64_t(0x80) << 56;
-  keccak_f1600(st);
+  keccak_p1600(st, 12);
   for (size_t i = 0; i < W; ++i) out.w[i] = st[i];
   bit = uint8_t(st[W] & 1);
 }
@@ -197,6 +197,24 @@ Task<std::shared_ptr<OtSetup>> base_ot_setup(Protocol& P, const std::vector<uint
   S->recv_seed0.assign(n, {});
   S->recv_seed1.assign(n, {});
   S->extensions.assign(n, 0);
+  S->arith_calls.assign(n, 0);
+
+  // Choice bits: delta (kappa), then for each modulus the bits of each alpha_t.
+  std::vector<uint8_t> choice;
+  for (size_t c = 0; c < kappa; ++c) choice.push_back(delta_bit(S->gk.delta, c));
+  for (auto& [m, a] : S->gk.alphas) {
+    OtSetup::ArithOt A;
+    A.modulus = m;
+    A.theta = uint32_t(a.size());
+    A.kbits = bit_length(m - 1);
+    for (uint32_t t = 0; t < A.theta; ++t)
+      for (uint32_t c = 0; c < A.kbits; ++c) choice.push_back(uint8_t((a[t] >> c) & 1));
+    A.chooser.assign(n, {});
+    A.prov0.assign(n, {});
+    A.prov1.assign(n, {});
+    S->arith.push_back(std::move(A));
+  }
+  const size_t total = choice.size();
 
   const auto L = base_ot_kem();
   const int k = mlkem::params(L).k;
@@ -210,9 +228,9 @@ Task<std::shared_ptr<OtSetup>> base_ot_setup(Protocol& P, const std::vector<uint
   Bytes enc(tb);
   for (uint32_t j = 0; j < n; ++j) {
     if (j == me) continue;
-    dks[j].resize(kappa);
-    for (size_t c = 0; c < kappa; ++c) {
-      const uint8_t b = delta_bit(S->gk.delta, c);
+    dks[j].resize(total);
+    for (size_t c = 0; c < total; ++c) {
+      const uint8_t b = choice[c];
       auto kp = mlkem::keygen(L);
       mlkem::PolyVec tb_vec, other;
       mlkem::decode_t(L, kp.ek.data(), tb_vec);
@@ -246,9 +264,8 @@ Task<std::shared_ptr<OtSetup>> base_ot_setup(Protocol& P, const std::vector<uint
   for (uint32_t j = 0; j < n; ++j) {
     if (j == me) continue;
     Reader rd(in1[j]);
-    S->recv_seed0[j].resize(kappa);
-    S->recv_seed1[j].resize(kappa);
-    for (size_t c = 0; c < kappa; ++c) {
+    std::vector<OtSetup::Seed> s0(total), s1(total);
+    for (size_t c = 0; c < total; ++c) {
       const uint8_t* rho = rd.ptr(32);
       const uint8_t* r0 = rd.ptr(tb);
       const uint8_t* r1 = rd.ptr(tb);
@@ -263,27 +280,43 @@ Task<std::shared_ptr<OtSetup>> base_ot_setup(Protocol& P, const std::vector<uint
         std::memcpy(ek.data() + tb, rho, 32);
         Bytes ct;
         Bytes key = mlkem::encaps(L, ek, ct);
-        (b ? S->recv_seed1 : S->recv_seed0)[j][c] = derive_seed(S->sid, j, me, uint32_t(c), uint8_t(b), key);
+        (b ? s1 : s0)[c] = derive_seed(S->sid, j, me, uint32_t(c), uint8_t(b), key);
         w2[j].raw(ct.data(), ct.size());
       }
     }
     rd.expect_done();
+    S->recv_seed0[j].assign(s0.begin(), s0.begin() + kappa);
+    S->recv_seed1[j].assign(s1.begin(), s1.begin() + kappa);
+    size_t off = kappa;
+    for (auto& A : S->arith) {
+      const size_t cols = size_t(A.theta) * A.kbits;
+      A.prov0[j].assign(s0.begin() + off, s0.begin() + off + cols);
+      A.prov1[j].assign(s1.begin() + off, s1.begin() + off + cols);
+      off += cols;
+    }
   }
   auto in2 = co_await P.exchange(make_outbox(w2, others), others);
 
   for (uint32_t j = 0; j < n; ++j) {
     if (j == me) continue;
     Reader rd(in2[j]);
-    S->send_seed[j].resize(kappa);
-    for (size_t c = 0; c < kappa; ++c) {
+    std::vector<OtSetup::Seed> mine(total);
+    for (size_t c = 0; c < total; ++c) {
       const uint8_t* c0 = rd.ptr(ctb);
       const uint8_t* c1 = rd.ptr(ctb);
-      const uint8_t b = delta_bit(S->gk.delta, c);
+      const uint8_t b = choice[c];
       Bytes ct(b ? c1 : c0, (b ? c1 : c0) + ctb);
       Bytes key = mlkem::decaps(L, dks[j][c], ct);
-      S->send_seed[j][c] = derive_seed(S->sid, me, j, uint32_t(c), b, key);
+      mine[c] = derive_seed(S->sid, me, j, uint32_t(c), b, key);
     }
     rd.expect_done();
+    S->send_seed[j].assign(mine.begin(), mine.begin() + kappa);
+    size_t off = kappa;
+    for (auto& A : S->arith) {
+      const size_t cols = size_t(A.theta) * A.kbits;
+      A.chooser[j].assign(mine.begin() + off, mine.begin() + off + cols);
+      off += cols;
+    }
   }
   co_return S;
 }
@@ -293,7 +326,7 @@ Task<std::shared_ptr<OtSetup>> base_ot_setup(Protocol& P, const std::vector<uint
 Bytes OtSetup::serialize() const {
   Writer w;
   w.raw("PQOT", 4);
-  w.u32(1);
+  w.u32(2);
   w.u32(uint32_t(kLambdaBits));
   w.u32(n);
   w.u32(me);
@@ -308,13 +341,28 @@ Bytes OtSetup::serialize() const {
       w.raw(recv_seed1[j][c].data(), 32);
     }
   }
+  w.u32(uint32_t(arith.size()));
+  for (auto& A : arith) {
+    w.u32(A.modulus);
+    w.u32(A.theta);
+    w.u32(A.kbits);
+    for (uint32_t j = 0; j < n; ++j) {
+      if (j == me) continue;
+      w.u64(arith_calls[j]);
+      for (size_t c = 0; c < size_t(A.theta) * A.kbits; ++c) {
+        w.raw(A.chooser[j][c].data(), 32);
+        w.raw(A.prov0[j][c].data(), 32);
+        w.raw(A.prov1[j][c].data(), 32);
+      }
+    }
+  }
   return w.take();
 }
 
 std::shared_ptr<OtSetup> OtSetup::deserialize(const Bytes& b) {
   Reader r(b);
   check(std::memcmp(r.ptr(4), "PQOT", 4) == 0, ErrorCode::Format, "ot setup: bad magic");
-  check(r.u32() == 1, ErrorCode::Format, "ot setup: unsupported version");
+  check(r.u32() == 2, ErrorCode::Format, "ot setup: unsupported version");
   check(r.u32() == kLambdaBits, ErrorCode::Format, "ot setup: lambda mismatch");
   auto S = std::make_shared<OtSetup>();
   S->n = r.u32();
@@ -338,6 +386,35 @@ std::shared_ptr<OtSetup> OtSetup::deserialize(const Bytes& b) {
       r.raw(S->recv_seed1[j][c].data(), 32);
     }
   }
+  S->arith_calls.assign(S->n, 0);
+  const uint32_t na = r.u32();
+  check(na <= 16, ErrorCode::Format, "ot setup: too many moduli");
+  for (uint32_t a = 0; a < na; ++a) {
+    OtSetup::ArithOt A;
+    A.modulus = r.u32();
+    A.theta = r.u32();
+    A.kbits = r.u32();
+    check(A.modulus >= 3 && A.kbits == bit_length(A.modulus - 1) && A.theta >= 1 && A.theta <= 64 &&
+              S->gk.alpha(A.modulus).size() == A.theta,
+          ErrorCode::Format, "ot setup: bad arithmetic OT parameters");
+    A.chooser.assign(S->n, {});
+    A.prov0.assign(S->n, {});
+    A.prov1.assign(S->n, {});
+    const size_t cols = size_t(A.theta) * A.kbits;
+    for (uint32_t j = 0; j < S->n; ++j) {
+      if (j == S->me) continue;
+      S->arith_calls[j] = r.u64();
+      A.chooser[j].resize(cols);
+      A.prov0[j].resize(cols);
+      A.prov1[j].resize(cols);
+      for (size_t c = 0; c < cols; ++c) {
+        r.raw(A.chooser[j][c].data(), 32);
+        r.raw(A.prov0[j][c].data(), 32);
+        r.raw(A.prov1[j][c].data(), 32);
+      }
+    }
+    S->arith.push_back(std::move(A));
+  }
   r.expect_done();
   return S;
 }
@@ -347,7 +424,7 @@ std::shared_ptr<OtSetup> OtSetup::deserialize(const Bytes& b) {
 namespace {
 
 void expand_column(const OtSetup::Seed& seed, uint64_t ext, uint64_t* out, size_t words) {
-  Shake128 x;
+  TurboShake128 x;
   x.absorb_str("pqc_mpc/ot/prg/").absorb(seed.data(), 32).absorb(&ext, 8);
   x.squeeze(out, words * 8);
 }
@@ -366,7 +443,7 @@ std::vector<Block> cols_to_rows(const std::vector<uint64_t>& cols, size_t mw) {
 }
 
 std::vector<Block> chi_values(const uint8_t seed[32], size_t count) {
-  Shake128 x;
+  TurboShake128 x;
   x.absorb_str("pqc_mpc/ot/kos/").absorb(seed, 32);
   std::vector<Block> v(count);
   x.squeeze(v.data(), count * kBlockBytes);
@@ -476,6 +553,96 @@ Task<void> cot_extend_all(Protocol& P, OtSetup& S, const std::vector<uint8_t>& c
   }
   for (uint32_t j = 0; j < n; ++j)
     if (j != me) ++S.extensions[j];
+}
+
+// ===================================================================== COPE
+
+uint32_t bit_length(uint64_t v) {
+  uint32_t b = 0;
+  while (v) {
+    ++b;
+    v >>= 1;
+  }
+  return b;
+}
+
+const OtSetup::ArithOt& OtSetup::arith_for(uint32_t modulus) const {
+  for (auto& A : arith)
+    if (A.modulus == modulus) return A;
+  fail(ErrorCode::BadArg, "ot setup: no arithmetic OTs for modulus " + std::to_string(modulus));
+}
+
+namespace {
+void expand_field(const OtSetup::Seed& seed, uint64_t call, uint32_t modulus, size_t count, std::vector<uint32_t>& out) {
+  TurboShake128 x;
+  x.absorb_str("pqc_mpc/ot/cope/").absorb(seed.data(), 32).absorb(&call, 8).absorb_u32(modulus);
+  std::vector<uint64_t> raw(count);
+  x.squeeze(raw.data(), count * 8);
+  out.resize(count);
+  for (size_t i = 0; i < count; ++i) out[i] = uint32_t(raw[i] % modulus);  // bias < 2^-40
+}
+}  // namespace
+
+Task<ArithShares> auth_inputs(Protocol& P, OtSetup& S, uint32_t modulus, const std::vector<uint32_t>& mine) {
+  const uint32_t n = P.parties(), me = P.party();
+  const auto& A = S.arith_for(modulus);
+  const auto& alpha = S.gk.alpha(modulus);
+  const size_t L = mine.size();
+  const uint32_t m = modulus;
+  for (uint32_t x : mine) check(x < m, ErrorCode::BadArg, "auth_inputs: value out of range");
+  const auto others = P.everyone_else();
+  ArithShares out(n, me, m, A.theta, L);
+  out.val = mine;
+  std::vector<uint32_t> pow2(A.kbits);
+  for (uint32_t c = 0; c < A.kbits; ++c) pow2[c] = uint32_t((uint64_t(1) << c) % m);
+
+  // Provider: u = G0 - G1 + x for every column; my MAC M_t = -sum_c 2^c G0.
+  std::vector<Writer> w(n);
+  std::vector<uint32_t> g0, g1, u(L);
+  for (uint32_t j = 0; j < n; ++j) {
+    if (j == me) continue;
+    const uint64_t call = S.arith_calls[j];
+    for (uint32_t t = 0; t < A.theta; ++t) {
+      uint32_t* mac = out.mac_row(j, t);
+      for (uint32_t c = 0; c < A.kbits; ++c) {
+        const size_t col = size_t(t) * A.kbits + c;
+        expand_field(A.prov0[j][col], call, m, L, g0);
+        expand_field(A.prov1[j][col], call, m, L, g1);
+        for (size_t i = 0; i < L; ++i) {
+          u[i] = add_mod(sub_mod(g0[i], g1[i], m), mine[i], m);
+          mac[i] = sub_mod(mac[i], mul_mod(pow2[c], g0[i], m), m);
+        }
+        w[j].raw(u.data(), L * 4);
+      }
+    }
+  }
+  auto in = co_await P.exchange(make_outbox(w, others), others);
+
+  // Key holder: q = G_{alpha bit} (+ u if the bit is 1) = G0 + bit * x; K_t = -sum_c 2^c q.
+  std::vector<uint32_t> q;
+  for (uint32_t j = 0; j < n; ++j) {
+    if (j == me) continue;
+    const uint64_t call = S.arith_calls[j];
+    Reader rd(in[j]);
+    for (uint32_t t = 0; t < A.theta; ++t) {
+      uint32_t* key = out.key_row(j, t);
+      for (uint32_t c = 0; c < A.kbits; ++c) {
+        const size_t col = size_t(t) * A.kbits + c;
+        rd.raw(u.data(), L * 4);
+        expand_field(A.chooser[j][col], call, m, L, q);
+        const bool bit = (alpha[t] >> c) & 1;
+        for (size_t i = 0; i < L; ++i) {
+          check(u[i] < m, ErrorCode::Abort, "auth_inputs: malformed correction from party " + std::to_string(j));
+          const uint32_t qi = bit ? add_mod(q[i], u[i], m) : q[i];
+          key[i] = sub_mod(key[i], mul_mod(pow2[c], qi, m), m);
+        }
+      }
+    }
+    rd.expect_done();
+  }
+  for (uint32_t j = 0; j < n; ++j)
+    if (j != me) ++S.arith_calls[j];
+  co_return out;
 }
 
 }  // namespace pqc_mpc::ot

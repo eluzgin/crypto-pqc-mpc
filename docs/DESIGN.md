@@ -118,7 +118,7 @@ calls, and messages carry the round index, so out-of-order delivery is buffered.
 `MPCCrypto_step`, but for n parties. Contexts in the middle of a protocol cannot
 be serialized: coroutine frames are opaque. Key shares and messages can.
 
-## 6. Dealer-free preprocessing (Boolean half of F_Corr)
+## 6. Dealer-free preprocessing (F_Corr without a dealer)
 
 The parties generate random bits and AND triples themselves. This is secure
 against n−1 malicious parties and post-quantum throughout. `ot.h` and
@@ -176,26 +176,78 @@ fallback provider. Tests cover:
 * A full ML-DSA-44 threshold signature whose bits and triples are all
   dealer-free.
 
-**Not yet dealer-free:** edaBits (arithmetic MACs mod q and p plus matching
-bits). The plan is OT-based oblivious linear evaluation for BDOZ MACs (θ keys
-per pair), then edaBits as in Escudero et al. (CRYPTO 2020). The global α keys
-are already sampled by each party in `OtSetup`.
+### 6.1 edaBits
 
-**Cost (n = 2, one machine):** about 520 bytes of traffic per triple. One
-ML-DSA-44 presign attempt needs about 457k triples, which took 7 s and 356 MB
-with a 1.5× margin. The cost is dominated by the u matrices and the per-triple
-block half-AND. Silent OT and newer triple protocols are the natural next
-optimization.
+An edaBit is a random r held both as a BDOZ sharing mod m (m = q or the small
+prime p) and as TinyOT-authenticated bits. Triptych consumes four kinds:
+full-range values mod q (masks for w) and mod p, and small-range values
+(fewer bits than m, e.g. the mask for y and the candidates that
+`bounded_edabits` filters). `make_edabits` produces them in four steps.
+
+5. **Arithmetic MACs (COPE, MASCOT orientation).** `SetupProtocol` adds
+   θ·⌈log₂ m⌉ base OTs per pair and modulus in which the key holder's choice
+   bits are the bits of its α_t. To authenticate inputs, the provider sends
+   u = G(k0) − G(k1) + x mod m per column; the key holder gets
+   G(k_bit) + bit·u = G(k0) + bit·x. Summing columns with weights 2^c gives
+   M = K + α_t·x (`ot::auth_inputs`, 1 round). A provider that uses different
+   x in different columns only learns α bits by causing aborts (the MASCOT
+   selective-failure argument); the MACs stay binding.
+6. **Conversion (Boolean → Z_m).** r is a sum of XOR-shared random aBits. Each
+   party j picks a private mask s_j of nb + 40 bits, authenticated both as
+   aBits (its own bits, no one else's) and mod m by COPE. GMW evaluates
+   v = r + Σ_j s_j over the integers and opens it; then
+   ⟨r⟩_m = (v mod m) − Σ_j ⟨s_j⟩_m. The 40 extra bits make v statistically
+   hide r. A party whose two encodings of s_j disagree shifts the arithmetic
+   side by an error ε of its own choosing, fixed before any later coin toss.
+   Cost: about n·(nb + 40) ANDs per value.
+7. **Verification.**
+   * *Full range:* r < m by rejection (GMW comparison; only the accept bit is
+     opened). N verified checkers come from B·N candidates (B = bucket size):
+     after a coin-tossed permutation each bucket's first element is checked
+     against each of the others by opening (g₁ + g_k) mod m in both domains
+     (a Boolean modular adder; the arithmetic sum). g_k is then discarded,
+     so the opened value hides g₁. A bucket passes only if all its errors
+     cancel pairwise, which needs every element of the bucket corrupted; with
+     B = ⌈1 + ρ/log₂N⌉ that happens with probability about 2^−ρ.
+   * *Small range* (2^nb < m): each value is checked once against a fresh
+     verified checker in the same way, so its error must be zero.
+   Full-range requests are served by verified checkers directly.
+
+`Request` lists the bits, triples and edaBit kinds to produce;
+`UsageRecorder` measures a protocol's consumption in a dry run (against a
+dealer, counts only) and scales it by a margin, since `bounded_edabits`
+rejection is random. The triples consumed internally by the edaBit circuits
+are generated on the fly in batches of 2^15–2^17.
+
+Tests: COPE relations under MAC-checked openings (n = 3, both moduli); edaBit
+values, bits and ranges for n = 2 and 3; inconsistent masks caught on both
+the checker path and the small-range path; and a full ML-DSA-44 threshold
+key generation and signature with no dealer at all.
+
+**Cost (n = 2, one machine, ML-DSA-44):**
+* Triples: about 520 bytes of traffic each.
+* edaBits: in a 360-value test batch about 0.75 MB each, mostly the triples
+  consumed by rejection, conversion and bucketed checks (B = 5–7 at these
+  batch sizes).
+* One presign attempt (91.8k bits, 731k triples and about 9.9k edaBits, with a
+  1.6× margin): 2.2–2.6 min and 6.0 GB. Key generation: 2.2 min, 5.6 GB.
+  The fully dealer-free test (`--heavy`) signed on its second attempt in 7 min.
+
+Silent OT, larger batches, multithreading and a hand-tuned C_pre are the
+natural next optimizations.
 
 ## 7. Security
 
 See README §Security for the full list. The main points:
 
-* **Partly dealer-free.** Bits and triples come from the protocol in §6.
-  edaBits still come from a dealer, which can recover the key. Removing it is
-  the main missing piece.
+* **Dealer-free.** Bits, triples and edaBits all come from the protocols in
+  §6; `TrustedDealer` remains for tests and dry runs only.
 * **Classical proof.** The paper's proof is for classical adversaries in the
-  ROM. Choose λ = 256 for symmetric margin.
+  ROM. Choose λ = 256 for symmetric margin. The preprocessing protocols are
+  standard (MASCOT, WRK17, Escudero et al.) but their composition here has
+  not been independently reviewed.
+* **Hashes.** High-volume OT-layer hashing and PRGs use TurboSHAKE128
+  (Keccak-p[1600,12], RFC 9861); everything else uses full SHA-3/SHAKE.
 * **Channels and broadcast.** Authenticated, private pairwise channels are
   required. There is no broadcast, so security is with selective abort.
 * **Constant time.** No constant-time guarantees.

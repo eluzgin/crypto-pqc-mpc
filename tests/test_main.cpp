@@ -11,17 +11,19 @@ std::vector<Case>& registry() {
 }  // namespace t
 
 int main(int argc, char** argv) {
-  bool fast = true, slow = true;
+  bool fast = true, slow = true, heavy = false;
   const char* only = nullptr;
   for (int i = 1; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--fast")) slow = false;
     else if (!std::strcmp(argv[i], "--slow")) fast = false;
+    else if (!std::strcmp(argv[i], "--heavy")) fast = slow = false, heavy = true;
     else only = argv[i];
   }
   int failed = 0, run = 0;
   for (auto& c : t::registry()) {
     if (only && !std::strstr(c.name, only)) continue;
-    if (!only && ((c.slow && !slow) || (!c.slow && !fast))) continue;
+    const bool want = c.kind == 0 ? fast : c.kind == 1 ? slow : heavy;
+    if (!only && !want) continue;
     ++run;
     auto t0 = std::chrono::steady_clock::now();
     std::printf("[ RUN  ] %s\n", c.name);

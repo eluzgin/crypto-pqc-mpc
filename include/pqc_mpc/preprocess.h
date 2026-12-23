@@ -16,9 +16,22 @@
 //     so a triple is leaky only if all B in its bucket are; B = ceil(1 + rho /
 //     log2 L) for L triples per chunk.
 //
+// edaBits (random r shared mod m and as bits) are produced as follows:
+//
+//  4. Conversion: a random XOR-shared r is moved to Z_m by opening
+//     v = r + sum_j s_j, where s_j is party j's private mask (40 bits wider
+//     than r, so v statistically hides r), authenticated as Boolean bits
+//     (aBits) and as an element of Z_m (COPE, ot::auth_inputs). Then
+//     <r>_m = v - sum_j <s_j>_m. A party whose two mask encodings disagree can
+//     only add an error of its own choosing, independent of honest data.
+//  5. Verified checkers: full-range edaBits (r < m by rejection) are bucketed;
+//     each bucket's first element is checked against the others by opening
+//     (g_1 + g_k) mod m in both domains (g_k is sacrificed).
+//  6. Every other edaBit (any range, e.g. small bounded ones) is checked against
+//     one fresh verified checker in the same way.
+//
 // The output is a PreprocessedRandomness store implementing the
-// CorrelatedRandomness interface. edaBits (the arithmetic half) are not yet
-// produced dealer-free: requests for them go to an optional fallback provider.
+// CorrelatedRandomness interface.
 #pragma once
 
 #include "pqc_mpc/dealer.h"
@@ -46,6 +59,24 @@ Task<void> leaky_triples(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_t c
 Task<void> and_triples(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_t count, BoolShares& a, BoolShares& b,
                        BoolShares& c);
 
+// One kind of edaBit: `count` values uniform in [0, min(modulus, 2^nbits)).
+struct EdaSpec {
+  uint32_t modulus = 0, nbits = 0;
+  size_t count = 0;
+};
+
+// What a PreprocessProtocol run should produce.
+struct Request {
+  size_t bits = 0, triples = 0;
+  std::vector<EdaSpec> edabits;
+  size_t chunk = size_t(1) << 16;  // triples per bucketing chunk
+};
+
+// Produces edaBits of the requested kinds into `out`, generating the triples
+// and bits it needs internally.
+Task<void> make_edabits(Protocol& P, ot::OtSetup& S, const Bytes& sid, const std::vector<EdaSpec>& specs,
+                        class PreprocessedRandomness& out);
+
 // A pool of preprocessed material, consumed in request order (all parties
 // make the same requests in the same order, as the protocols guarantee).
 class PreprocessedRandomness : public CorrelatedRandomness {
@@ -66,8 +97,10 @@ class PreprocessedRandomness : public CorrelatedRandomness {
 
   void add_bits(const BoolShares& b);
   void add_triples(const BoolShares& a, const BoolShares& b, const BoolShares& c);
+  void add_edabits(uint32_t modulus, uint32_t nbits, const ArithShares& v, const std::vector<BoolShares>& bits);
   size_t bits_available() const { return bits_.size - bits_off_; }
   size_t triples_available() const { return ta_.size - tri_off_; }
+  size_t edabits_available(uint32_t modulus, uint32_t nbits) const;
 
   Bytes serialize() const;  // remaining material only
   static std::shared_ptr<PreprocessedRandomness> deserialize(const Bytes& b);
@@ -77,6 +110,14 @@ class PreprocessedRandomness : public CorrelatedRandomness {
   GlobalKeys gk_;
   BoolShares bits_, ta_, tb_, tc_;
   size_t bits_off_ = 0, tri_off_ = 0;
+  struct EdaPool {
+    uint32_t modulus, nbits;
+    ArithShares value;
+    std::vector<BoolShares> bits;
+    size_t off = 0;
+  };
+  std::vector<EdaPool> eda_;
+  EdaPool* pool(uint32_t modulus, uint32_t nbits);
   std::shared_ptr<CorrelatedRandomness> fallback_;
 };
 
@@ -94,12 +135,34 @@ class SetupProtocol : public Protocol {
   std::shared_ptr<ot::OtSetup> setup_;
 };
 
-// Produces `bits` authenticated random bits and `triples` AND triples, in
-// chunks of at most `chunk` triples (bounds memory; larger chunks need
-// smaller buckets). The setup's extension counters advance, so persist the
-// setup again afterwards.
+// Records what a protocol run consumes (wrap any provider, e.g. a dealer in a
+// dry run), to size a Request.
+class UsageRecorder : public CorrelatedRandomness {
+ public:
+  explicit UsageRecorder(std::shared_ptr<CorrelatedRandomness> inner) : in_(std::move(inner)) {}
+  uint32_t parties() const override { return in_->parties(); }
+  uint32_t party() const override { return in_->party(); }
+  const GlobalKeys& global_keys() const override { return in_->global_keys(); }
+  BoolShares random_bits(const std::string& label, size_t count) override;
+  void and_triples(const std::string& label, size_t count, BoolShares& a, BoolShares& b, BoolShares& c) override;
+  void edabits(const std::string& label, uint32_t modulus, uint32_t nbits, size_t count, ArithShares& value,
+               std::vector<BoolShares>& bits) override;
+  // The consumption so far, scaled by `margin` (plus a small constant slack).
+  Request request(double margin = 1.25) const;
+  void reset() { used_ = Request(); }
+
+ private:
+  std::shared_ptr<CorrelatedRandomness> in_;
+  Request used_;
+};
+
+// Produces the material of a Request: authenticated random bits, AND triples
+// (in chunks; larger chunks need smaller buckets) and edaBits. The setup's
+// OT counters advance, so persist the setup again afterwards: never run two
+// preprocessings from the same saved setup.
 class PreprocessProtocol : public Protocol {
  public:
+  PreprocessProtocol(std::shared_ptr<ot::OtSetup> setup, Request request);
   PreprocessProtocol(std::shared_ptr<ot::OtSetup> setup, size_t bits, size_t triples, size_t chunk = size_t(1) << 16);
   std::shared_ptr<PreprocessedRandomness> result() const;
 
@@ -108,7 +171,7 @@ class PreprocessProtocol : public Protocol {
 
  private:
   std::shared_ptr<ot::OtSetup> setup_;
-  size_t bits_, triples_, chunk_;
+  Request req_;
   std::shared_ptr<PreprocessedRandomness> out_;
 };
 
@@ -118,6 +181,7 @@ namespace testing {
 struct Faults {
   int party = -1;               // which party misbehaves (-1: nobody)
   bool flip_half_and = false;   // flip every half-AND bit sent to the next peer
+  int bad_mask_nbits = -1;      // edaBit conversions of this width: arithmetic mask off by one
 };
 Faults& faults();
 }  // namespace testing
