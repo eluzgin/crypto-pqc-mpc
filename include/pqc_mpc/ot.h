@@ -65,7 +65,16 @@ class OtSetup {
   // [peer][column]
   std::vector<std::vector<Seed>> send_seed;  // I am COT sender to peer: seed for choice delta_c
   std::vector<std::vector<Seed>> recv_seed0, recv_seed1;  // I am COT receiver from peer
-  std::vector<uint64_t> extensions;  // extension calls run with each peer
+  std::vector<uint64_t> extensions;  // extension calls started with each peer
+
+  // Set as soon as any run on this setup fails (a check caught a deviating
+  // peer, or a message was malformed). The consistency checks leak a little
+  // about delta/alpha each time a cheater trips them, which is acceptable once
+  // but adds up over retries, so a retired setup refuses all further use
+  // (ErrorCode::State). Run SetupProtocol again; key shares made under the
+  // retired setup's MAC keys should be replaced as well.
+  bool retired = false;
+  void require_usable() const;
 
   // Arithmetic MACs (COPE): per modulus m, theta * kbits base OTs per peer in
   // which the key holder's choice bits are the bits of its alpha_t keys.
@@ -75,7 +84,7 @@ class OtSetup {
     std::vector<std::vector<Seed>> prov0, prov1;  // [peer][col]: I authenticate my inputs to peer
   };
   std::vector<ArithOt> arith;
-  std::vector<uint64_t> arith_calls;  // COPE calls run with each peer
+  std::vector<uint64_t> arith_calls;  // COPE calls started with each peer
   const ArithOt& arith_for(uint32_t modulus) const;
 
   Bytes serialize() const;
@@ -90,6 +99,9 @@ Task<std::shared_ptr<OtSetup>> base_ot_setup(Protocol& P, const std::vector<uint
 // toward everyone (3 rounds). Fills `out` as authenticated shares of my bits:
 // out.bit = choice, out.M(j, i) = t_i (receiver from j), out.K(j, i) = q_i
 // (sender to j). Throws ErrorCode::Abort if a peer fails the KOS check.
+// The per-peer stream counters are advanced before anything is sent, so a
+// run that fails or is abandoned never reuses a PRG stream; any failure
+// retires the setup.
 // Consistency of the choice bits across peers is NOT checked here (see
 // preprocess.h, which does).
 Task<void> cot_extend_all(Protocol& P, OtSetup& S, const std::vector<uint8_t>& choice, BoolShares& out);

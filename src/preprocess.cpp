@@ -109,7 +109,8 @@ Task<Bytes> coin_toss(Protocol& P, const Bytes& sid, const std::string& tag) {
 
 // ------------------------------------------------------------------ aBits
 
-Task<BoolShares> abits(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_t count) {
+namespace {
+Task<BoolShares> abits_impl(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_t count) {
   const uint32_t n = P.parties(), me = P.party();
   const size_t total = count + kRhoBits;
   Prg prg;
@@ -140,11 +141,24 @@ Task<BoolShares> abits(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_t cou
   co_await echo_check(P, bits_digest(opened), "aBit consistency");
   co_return sh.slice(0, count);
 }
+}  // namespace
+
+// Public entry points: any failure retires the setup (see OtSetup::retired).
+Task<BoolShares> abits(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_t count) {
+  S.require_usable();
+  try {
+    co_return co_await abits_impl(P, S, sid, count);
+  } catch (...) {
+    S.retired = true;
+    throw;
+  }
+}
 
 // ------------------------------------------------------------------ leaky AND
 
-Task<void> leaky_triples(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_t L, BoolShares& x, BoolShares& y,
-                         BoolShares& z) {
+namespace {
+Task<void> leaky_triples_impl(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_t L, BoolShares& x, BoolShares& y,
+                              BoolShares& z) {
   const uint32_t n = P.parties(), me = P.party();
   const Block& D = S.gk.delta;
   const auto others = P.everyone_else();
@@ -254,11 +268,24 @@ Task<void> leaky_triples(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_t L
   }
   if (sum != Block()) fail(ErrorCode::Abort, "leaky AND: triple check failed");
 }
+}  // namespace
+
+Task<void> leaky_triples(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_t L, BoolShares& x, BoolShares& y,
+                         BoolShares& z) {
+  S.require_usable();
+  try {
+    co_await leaky_triples_impl(P, S, sid, L, x, y, z);
+  } catch (...) {
+    S.retired = true;
+    throw;
+  }
+}
 
 // ------------------------------------------------------------------ bucketing
 
-Task<void> and_triples(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_t L, BoolShares& a, BoolShares& b,
-                       BoolShares& c) {
+namespace {
+Task<void> and_triples_impl(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_t L, BoolShares& a, BoolShares& b,
+                            BoolShares& c) {
   const uint32_t n = P.parties(), me = P.party();
   const uint32_t B = bucket_size(L);
   const size_t total = size_t(B) * L;
@@ -293,6 +320,18 @@ Task<void> and_triples(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_t L, 
       c.xor_elem(k, Z, t);
       if (d[k * (B - 1) + (m - 1)]) c.xor_elem(k, X, t);
     }
+}
+}  // namespace
+
+Task<void> and_triples(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_t L, BoolShares& a, BoolShares& b,
+                       BoolShares& c) {
+  S.require_usable();
+  try {
+    co_await and_triples_impl(P, S, sid, L, a, b, c);
+  } catch (...) {
+    S.retired = true;
+    throw;
+  }
 }
 
 
@@ -494,10 +533,8 @@ Task<void> verified_checkers(EdaCtx& c, uint32_t m, size_t N, std::vector<BoolSh
   value = G.gather(first);
 }
 
-}  // namespace
-
-Task<void> make_edabits(Protocol& P, ot::OtSetup& S, const Bytes& sid, const std::vector<EdaSpec>& specs,
-                        PreprocessedRandomness& out) {
+Task<void> make_edabits_impl(Protocol& P, ot::OtSetup& S, const Bytes& sid, const std::vector<EdaSpec>& specs,
+                             PreprocessedRandomness& out) {
   EdaCtx c{P, S, sid, PreprocessedRandomness(P.parties(), P.party(), S.gk)};
   std::vector<uint32_t> moduli;
   for (auto& sp : specs) {
@@ -529,6 +566,19 @@ Task<void> make_edabits(Protocol& P, ot::OtSetup& S, const Bytes& sid, const std
       off += sp.count;
     }
     (void)km;
+  }
+}
+
+}  // namespace
+
+Task<void> make_edabits(Protocol& P, ot::OtSetup& S, const Bytes& sid, const std::vector<EdaSpec>& specs,
+                        PreprocessedRandomness& out) {
+  S.require_usable();
+  try {
+    co_await make_edabits_impl(P, S, sid, specs, out);
+  } catch (...) {
+    S.retired = true;
+    throw;
   }
 }
 
@@ -713,6 +763,7 @@ Task<void> SetupProtocol::body() { setup_ = co_await ot::base_ot_setup(*this, mo
 PreprocessProtocol::PreprocessProtocol(std::shared_ptr<ot::OtSetup> setup, Request request)
     : Protocol(setup->n, setup->me, kPreprocessCode), setup_(std::move(setup)), req_(std::move(request)) {
   check(req_.chunk >= 1, ErrorCode::BadArg, "preprocess: chunk must be positive");
+  setup_->require_usable();
 }
 
 PreprocessProtocol::PreprocessProtocol(std::shared_ptr<ot::OtSetup> setup, size_t bits, size_t triples, size_t chunk)
@@ -724,19 +775,26 @@ std::shared_ptr<PreprocessedRandomness> PreprocessProtocol::result() const {
 }
 
 Task<void> PreprocessProtocol::body() {
-  const Bytes sid = co_await agree_session_id(*this, "preprocess");
-  auto out = std::make_shared<PreprocessedRandomness>(parties(), party(), setup_->gk);
-  if (req_.bits) out->add_bits(co_await abits(*this, *setup_, tagged(sid, "bits"), req_.bits));
-  size_t remaining = req_.triples;
-  for (uint64_t k = 0; remaining; ++k) {
-    const size_t L = std::min(req_.chunk, remaining);
-    BoolShares a, b, c;
-    co_await and_triples(*this, *setup_, tagged(sid, "triples/" + std::to_string(k)), L, a, b, c);
-    out->add_triples(a, b, c);
-    remaining -= L;
+  setup_->require_usable();
+  try {
+    const Bytes sid = co_await agree_session_id(*this, "preprocess");
+    auto out = std::make_shared<PreprocessedRandomness>(parties(), party(), setup_->gk);
+    if (req_.bits) out->add_bits(co_await abits(*this, *setup_, tagged(sid, "bits"), req_.bits));
+    size_t remaining = req_.triples;
+    for (uint64_t k = 0; remaining; ++k) {
+      const size_t L = std::min(req_.chunk, remaining);
+      BoolShares a, b, c;
+      co_await and_triples(*this, *setup_, tagged(sid, "triples/" + std::to_string(k)), L, a, b, c);
+      out->add_triples(a, b, c);
+      remaining -= L;
+    }
+    if (!req_.edabits.empty()) co_await make_edabits(*this, *setup_, tagged(sid, "edabits"), req_.edabits, *out);
+    out_ = std::move(out);
+  } catch (...) {
+    // Material from a failed run is discarded and the setup is not used again.
+    setup_->retired = true;
+    throw;
   }
-  if (!req_.edabits.empty()) co_await make_edabits(*this, *setup_, tagged(sid, "edabits"), req_.edabits, *out);
-  out_ = std::move(out);
 }
 
 }  // namespace pqc_mpc::pre

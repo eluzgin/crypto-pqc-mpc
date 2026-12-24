@@ -160,6 +160,49 @@ TEST_CASE(cot_kos_check_catches_bad_receiver) {
     aborted = e.code() == ErrorCode::Abort;
   }
   REQUIRE(aborted);
+  // The stream counters were reserved before anything was sent, so the failed
+  // run cannot be replayed on the same PRG streams.
+  REQUIRE(setups[0]->extensions[1] == 1 && setups[1]->extensions[0] == 1);
+  // The party that caught the cheater retires its setup: no further use, and
+  // the flag survives serialization.
+  REQUIRE(setups[0]->retired);
+  auto reloaded = ot::OtSetup::deserialize(setups[0]->serialize());
+  REQUIRE(reloaded->retired);
+  for (auto& s : {setups[0], reloaded}) {
+    REQUIRE_THROWS_CODE(pre::PreprocessProtocol(s, 10, 10), ErrorCode::State);
+    bool refused = false;
+    try {
+      t::FnProtocol p(n, 0, [&](Protocol& P) -> Task<void> {
+        std::vector<uint8_t> x(10, 1);
+        BoolShares out;
+        co_await ot::cot_extend_all(P, *s, x, out);
+      });
+      p.start();
+    } catch (const Error& e) {
+      refused = e.code() == ErrorCode::State;
+    }
+    REQUIRE(refused);
+  }
+}
+
+TEST_CASE(successful_runs_keep_the_setup_usable) {
+  const uint32_t n = 2;
+  auto setups = run_setup(n, {mldsa::Q});
+  for (int round = 1; round <= 2; ++round) {
+    run_preprocess(setups, 50, 100, 100);
+    for (auto& s : setups) REQUIRE(!s->retired);
+    // Every extension call advanced the counters in step on both sides.
+    REQUIRE(setups[0]->extensions[1] == setups[1]->extensions[0] && setups[0]->extensions[1] > 0);
+    for (auto& s : setups) s = ot::OtSetup::deserialize(s->serialize());
+    for (auto& s : setups) REQUIRE(!s->retired);
+  }
+  const uint64_t before = setups[0]->arith_calls[1];
+  run_fn(n, [&](uint32_t i, Protocol& P) -> Task<void> {
+    std::vector<uint32_t> in(8, 5);
+    (void)co_await ot::auth_inputs(P, *setups[i], mldsa::Q, in);
+  });
+  REQUIRE(setups[0]->arith_calls[1] == before + 1 && setups[1]->arith_calls[0] == before + 1);
+  for (auto& s : setups) REQUIRE(!s->retired);
 }
 
 TEST_CASE(bucket_sizes) {
@@ -213,6 +256,10 @@ TEST_CASE(leaky_and_check_catches_cheating) {
   }
   pre::testing::faults() = {};
   REQUIRE(aborted);
+  // An honest party saw the failed check: its setup is retired and refuses reuse.
+  REQUIRE(setups[0]->retired || setups[2]->retired);
+  const auto& burned = setups[0]->retired ? setups[0] : setups[2];
+  REQUIRE_THROWS_CODE(pre::PreprocessProtocol(burned, 0, 10, 10), ErrorCode::State);
 }
 
 TEST_CASE(gmw_and_garbling_on_dealer_free_material) {
@@ -385,6 +432,9 @@ TEST_CASE(edabit_checks_catch_inconsistent_masks) {
     }
     pre::testing::faults() = {};
     REQUIRE(what.find("edaBits: consistency check failed") != std::string::npos);
+    // Whichever party hit the failed check first has retired its setup (the
+    // fault hook only skews party 1's input, so its own check code fires too).
+    REQUIRE(setups[0]->retired || setups[1]->retired);
   }
 }
 
