@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased: review fixes (branch `improvements`)
+
+From a correctness review of the dealer-free layer.
+
+### Fixed
+- **Stream counters advance before sending.** `ot::cot_extend_all` and
+  `ot::auth_inputs` used to bump their per-peer counters only after a
+  successful finish, so a failed or abandoned run would reuse the same PRG
+  streams with new secrets. They are now reserved before the first message.
+- **A failed run retires the setup.** Any failure in setup or preprocessing
+  sets `OtSetup::retired`; a retired setup refuses all further use
+  (`ErrorCode::State`). This stops a cheater from learning a long-term MAC key
+  a bit at a time over repeated aborted runs.
+
+### Changed
+- `OtSetup` serialization is now version 3 (adds the retired flag); setups
+  saved by earlier versions must be regenerated.
+
+### Known limitations (from the review, not yet addressed)
+- After a retired setup, key shares made under it should be replaced too;
+  there is no key-share refresh yet, so this means a new key.
+- The KOS15 check has a known proof gap; `ot::auth_inputs` lacks a
+  MASCOT-style consistency check.
+- A failure that only shows up in a later protocol (a MAC-checked opening
+  during presign or signing) does not retire the setup.
+- The 40-bit statistical masks apply per value, and the 256-bit build still
+  uses 128-bit-strength hashes in places.
+- Deserializers need size and consistency hardening.
+
 ## Unreleased: dealer-free preprocessing (branch `dealer-free`)
 
 No trusted dealer is needed any more: the parties generate random bits, AND

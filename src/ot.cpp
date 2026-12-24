@@ -321,15 +321,21 @@ Task<std::shared_ptr<OtSetup>> base_ot_setup(Protocol& P, const std::vector<uint
   co_return S;
 }
 
+void OtSetup::require_usable() const {
+  check(!retired, ErrorCode::State,
+        "ot setup: retired after a failed run; run the setup protocol again (and replace key shares made under it)");
+}
+
 // ===================================================================== serialization
 
 Bytes OtSetup::serialize() const {
   Writer w;
   w.raw("PQOT", 4);
-  w.u32(2);
+  w.u32(3);
   w.u32(uint32_t(kLambdaBits));
   w.u32(n);
   w.u32(me);
+  w.u8(retired ? 1 : 0);
   gk.serialize(w);
   w.bytes(sid);
   for (uint32_t j = 0; j < n; ++j) {
@@ -362,11 +368,14 @@ Bytes OtSetup::serialize() const {
 std::shared_ptr<OtSetup> OtSetup::deserialize(const Bytes& b) {
   Reader r(b);
   check(std::memcmp(r.ptr(4), "PQOT", 4) == 0, ErrorCode::Format, "ot setup: bad magic");
-  check(r.u32() == 2, ErrorCode::Format, "ot setup: unsupported version");
+  check(r.u32() == 3, ErrorCode::Format, "ot setup: unsupported version");
   check(r.u32() == kLambdaBits, ErrorCode::Format, "ot setup: lambda mismatch");
   auto S = std::make_shared<OtSetup>();
   S->n = r.u32();
   S->me = r.u32();
+  const uint8_t retired_flag = r.u8();
+  check(retired_flag <= 1, ErrorCode::Format, "ot setup: bad retired flag");
+  S->retired = retired_flag != 0;
   check(S->n >= 2 && S->n <= 1024 && S->me < S->n, ErrorCode::Format, "ot setup: bad party indices");
   S->gk = GlobalKeys::deserialize(r);
   S->sid = r.bytes();
@@ -452,9 +461,14 @@ std::vector<Block> chi_values(const uint8_t seed[32], size_t count) {
 
 }  // namespace
 
-Task<void> cot_extend_all(Protocol& P, OtSetup& S, const std::vector<uint8_t>& choice, BoolShares& out) {
+namespace {
+Task<void> cot_extend_impl(Protocol& P, OtSetup& S, const std::vector<uint8_t>& choice, BoolShares& out) {
   const uint32_t n = P.parties(), me = P.party();
-  check(S.n == n && S.me == me, ErrorCode::BadArg, "cot: setup does not match protocol");
+  // Reserve this call's PRG streams before anything is sent: a run that fails
+  // or is abandoned must never reuse them with different choice bits.
+  const std::vector<uint64_t> ext = S.extensions;
+  for (uint32_t j = 0; j < n; ++j)
+    if (j != me) ++S.extensions[j];
   constexpr size_t kappa = kLambdaBits;
   const size_t m = choice.size();
   const size_t mw = (m + kappa + 40 + 63) / 64;
@@ -478,8 +492,8 @@ Task<void> cot_extend_all(Protocol& P, OtSetup& S, const std::vector<uint8_t>& c
     tcol[j].assign(kappa * mw, 0);
     for (size_t c = 0; c < kappa; ++c) {
       uint64_t* t = tcol[j].data() + c * mw;
-      expand_column(S.recv_seed0[j][c], S.extensions[j], t, mw);
-      expand_column(S.recv_seed1[j][c], S.extensions[j], g1.data(), mw);
+      expand_column(S.recv_seed0[j][c], ext[j], t, mw);
+      expand_column(S.recv_seed1[j][c], ext[j], g1.data(), mw);
       for (size_t i = 0; i < mw; ++i) u[i] = t[i] ^ g1[i] ^ x[i];
       w1[j].raw(u.data(), mw * 8);
     }
@@ -497,7 +511,7 @@ Task<void> cot_extend_all(Protocol& P, OtSetup& S, const std::vector<uint8_t>& c
     for (size_t c = 0; c < kappa; ++c) {
       const uint8_t* up = rd.ptr(mw * 8);
       uint64_t* q = qcol[j].data() + c * mw;
-      expand_column(S.send_seed[j][c], S.extensions[j], q, mw);
+      expand_column(S.send_seed[j][c], ext[j], q, mw);
       if (delta_bit(S.gk.delta, c)) {
         std::memcpy(u.data(), up, mw * 8);
         for (size_t i = 0; i < mw; ++i) q[i] ^= u[i];
@@ -551,8 +565,18 @@ Task<void> cot_extend_all(Protocol& P, OtSetup& S, const std::vector<uint8_t>& c
       fail(ErrorCode::Abort, "cot: KOS consistency check failed for party " + std::to_string(j));
     for (size_t i = 0; i < m; ++i) out.K(j, i) = q[i];
   }
-  for (uint32_t j = 0; j < n; ++j)
-    if (j != me) ++S.extensions[j];
+}
+}  // namespace
+
+Task<void> cot_extend_all(Protocol& P, OtSetup& S, const std::vector<uint8_t>& choice, BoolShares& out) {
+  check(S.n == P.parties() && S.me == P.party(), ErrorCode::BadArg, "cot: setup does not match protocol");
+  S.require_usable();
+  try {
+    co_await cot_extend_impl(P, S, choice, out);
+  } catch (...) {
+    S.retired = true;  // a failed run may have leaked about delta: no further use
+    throw;
+  }
 }
 
 // ===================================================================== COPE
@@ -583,13 +607,17 @@ void expand_field(const OtSetup::Seed& seed, uint64_t call, uint32_t modulus, si
 }
 }  // namespace
 
-Task<ArithShares> auth_inputs(Protocol& P, OtSetup& S, uint32_t modulus, const std::vector<uint32_t>& mine) {
+namespace {
+Task<ArithShares> auth_inputs_impl(Protocol& P, OtSetup& S, uint32_t modulus, const std::vector<uint32_t>& mine) {
   const uint32_t n = P.parties(), me = P.party();
   const auto& A = S.arith_for(modulus);
   const auto& alpha = S.gk.alpha(modulus);
   const size_t L = mine.size();
   const uint32_t m = modulus;
-  for (uint32_t x : mine) check(x < m, ErrorCode::BadArg, "auth_inputs: value out of range");
+  // Reserve this call's pads before anything is sent (see cot_extend_all).
+  const std::vector<uint64_t> calls = S.arith_calls;
+  for (uint32_t j = 0; j < n; ++j)
+    if (j != me) ++S.arith_calls[j];
   const auto others = P.everyone_else();
   ArithShares out(n, me, m, A.theta, L);
   out.val = mine;
@@ -601,7 +629,7 @@ Task<ArithShares> auth_inputs(Protocol& P, OtSetup& S, uint32_t modulus, const s
   std::vector<uint32_t> g0, g1, u(L);
   for (uint32_t j = 0; j < n; ++j) {
     if (j == me) continue;
-    const uint64_t call = S.arith_calls[j];
+    const uint64_t call = calls[j];
     for (uint32_t t = 0; t < A.theta; ++t) {
       uint32_t* mac = out.mac_row(j, t);
       for (uint32_t c = 0; c < A.kbits; ++c) {
@@ -622,7 +650,7 @@ Task<ArithShares> auth_inputs(Protocol& P, OtSetup& S, uint32_t modulus, const s
   std::vector<uint32_t> q;
   for (uint32_t j = 0; j < n; ++j) {
     if (j == me) continue;
-    const uint64_t call = S.arith_calls[j];
+    const uint64_t call = calls[j];
     Reader rd(in[j]);
     for (uint32_t t = 0; t < A.theta; ++t) {
       uint32_t* key = out.key_row(j, t);
@@ -640,9 +668,21 @@ Task<ArithShares> auth_inputs(Protocol& P, OtSetup& S, uint32_t modulus, const s
     }
     rd.expect_done();
   }
-  for (uint32_t j = 0; j < n; ++j)
-    if (j != me) ++S.arith_calls[j];
   co_return out;
+}
+}  // namespace
+
+Task<ArithShares> auth_inputs(Protocol& P, OtSetup& S, uint32_t modulus, const std::vector<uint32_t>& mine) {
+  check(S.n == P.parties() && S.me == P.party(), ErrorCode::BadArg, "auth_inputs: setup does not match protocol");
+  S.arith_for(modulus);  // BadArg if the setup has no OTs for this modulus
+  for (uint32_t x : mine) check(x < modulus, ErrorCode::BadArg, "auth_inputs: value out of range");
+  S.require_usable();
+  try {
+    co_return co_await auth_inputs_impl(P, S, modulus, mine);
+  } catch (...) {
+    S.retired = true;  // see cot_extend_all
+    throw;
+  }
 }
 
 }  // namespace pqc_mpc::ot

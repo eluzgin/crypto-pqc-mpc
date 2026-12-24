@@ -246,6 +246,17 @@ See README §Security for the full list. The main points:
   ROM. Choose λ = 256 for symmetric margin. The preprocessing protocols are
   standard (MASCOT, WRK17, Escudero et al.) but their composition here has
   not been independently reviewed.
+* **Long-term MAC keys.** Δ and α live in `OtSetup` across runs and are
+  baked into key shares. The KOS check, COPE and the base-OT ciphertexts
+  each let a cheater learn about one key bit per attempt at the price of a
+  detected abort. Within one run that is the standard trade-off; across
+  retries it would add up, so any failure in setup or preprocessing sets
+  `OtSetup::retired` (persisted, format v3) and every entry point then
+  refuses the setup. Per-peer stream counters are advanced before the first
+  message of each call, so a failed or abandoned run cannot replay a PRG
+  stream with new secrets. Still open: the KOS15 proof gap, a consistency
+  check for COPE inputs, and failures that only surface in a later protocol
+  (a MAC-checked opening outside preprocessing does not retire the setup).
 * **Hashes.** High-volume OT-layer hashing and PRGs use TurboSHAKE128
   (Keccak-p[1600,12], RFC 9861); everything else uses full SHA-3/SHAKE.
 * **Channels and broadcast.** Authenticated, private pairwise channels are

@@ -123,6 +123,8 @@ pre::PreprocessProtocol prep(S, req);
 auto store = prep.result();                    // a CorrelatedRandomness
 tmldsa::PresignProtocol presign(key_share, store);
 // Persist S again: its OT counters advanced. Never rerun from an old copy.
+// If a run fails, S is retired (S->retired) and refuses further use: run the
+// setup again, and replace key shares made under the old setup.
 ```
 
 The same applies to key generation. `tests/test_preprocess.cpp`
@@ -186,12 +188,25 @@ docs/DESIGN.md              protocol walkthrough, mapping to the paper, security
    while others finish (selective abort, as in the paper).
 4. **n-of-n only.** Every party must take part in each signature. There is no
    t-of-n access structure yet.
-5. **Presignatures** are single-use and in-memory only. Reusing one would leak
+5. **A failed preprocessing run retires the setup.** The consistency checks
+   in the OT layer leak a little about a party's long-term MAC keys each time
+   a cheater trips them. That is acceptable once but would add up over
+   retries, so any failure in setup or preprocessing marks the `OtSetup` as
+   retired and it refuses further use. Key shares carry MACs under the same
+   keys, so after such a failure generate a new setup and new key shares. A
+   cheating party can therefore force a re-key (denial of service), but
+   cannot wear the keys down. Stream counters are reserved before anything
+   is sent, so a failed or abandoned run never reuses a PRG stream; still,
+   persist the setup after every run and never run two preprocessings from
+   one setup at once. Open items from the review: the KOS15 check has a known
+   proof gap (use a repaired variant such as SoftSpokenOT's), and
+   `ot::auth_inputs` has no MASCOT-style consistency check yet.
+6. **Presignatures** are single-use and in-memory only. Reusing one would leak
    the key, and the library enforces single use per object.
-6. **Not yet ported from Unbound:** key-share refresh, backup and BIP32. Not
+7. **Not yet ported from Unbound:** key-share refresh, backup and BIP32. Not
    constant-time throughout, especially the reference ML-DSA arithmetic and the
    garbled-circuit evaluation. Not audited.
-7. **Preprocessing cost.** Dealer-free preprocessing works but is heavy. At
+8. **Preprocessing cost.** Dealer-free preprocessing works but is heavy. At
    n = 2 for ML-DSA-44 on one machine, one presign attempt's material (with a
    1.6× margin) took about 2.3 min and 6 GB of traffic, most of it for about
    10k edaBits; key generation took about the same. With about 4.3 attempts
@@ -199,7 +214,7 @@ docs/DESIGN.md              protocol walkthrough, mapping to the paper, security
    roughly with n². The main levers are silent OT (Ferret) for the triples,
    larger edaBit batches (smaller buckets), multithreading and a hand-tuned
    C_pre.
-8. **Efficiency.** C_post matches the paper's AND counts exactly (18,431 /
+9. **Efficiency.** C_post matches the paper's AND counts exactly (18,431 /
    28,159 / 34,559). C_pre uses a generic divider for Decompose, 356 ANDs per
    low-bit coefficient against the paper's hand-optimized 229, so the offline
    phase is somewhat larger than reported.
