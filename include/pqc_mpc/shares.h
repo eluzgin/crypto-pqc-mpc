@@ -9,9 +9,11 @@
 //    probability at most m^-theta (>= 40 bits of statistical security).
 //
 // Both are SIMD containers: one object holds `size` independent sharings.
-// Every mac/key row is stored for all n parties; the row of the owner is unused.
+// BoolShares store one mac/key row per other party (n - 1 rows); ArithShares
+// store a row for all n parties, the owner's unused.
 #pragma once
 
+#include <cassert>
 #include <utility>
 
 #include "pqc_mpc/common.h"
@@ -73,17 +75,29 @@ class BoolShares {
   uint32_t n = 0, me = 0;
   size_t size = 0;
   std::vector<uint8_t> bit;  // my shares
-  std::vector<Block> mac;    // row j: M_j[x_me]  (j != me)
-  std::vector<Block> key;    // row j: K_me[x_j]  (j != me)
+  std::vector<Block> mac;    // row(j): M_j[x_me]  (j != me)
+  std::vector<Block> key;    // row(j): K_me[x_j]  (j != me)
 
   BoolShares() = default;
   BoolShares(uint32_t n_, uint32_t me_, size_t size_)
-      : n(n_), me(me_), size(size_), bit(size_, 0), mac(size_t(n_) * size_), key(size_t(n_) * size_) {}
+      : n(n_), me(me_), size(size_), bit(size_, 0), mac(rows(n_) * size_), key(rows(n_) * size_) {}
 
-  Block& M(uint32_t j, size_t i) { return mac[j * size + i]; }
-  const Block& M(uint32_t j, size_t i) const { return mac[j * size + i]; }
-  Block& K(uint32_t j, size_t i) { return key[j * size + i]; }
-  const Block& K(uint32_t j, size_t i) const { return key[j * size + i]; }
+  static size_t rows(uint32_t n_) { return n_ ? size_t(n_) - 1 : 0; }
+  // Row of party j != me in mac and key.
+  size_t row(uint32_t j) const {
+    assert(j != me && j < n);
+    return j < me ? j : j - 1;
+  }
+  Block& M(uint32_t j, size_t i) { return mac[row(j) * size + i]; }
+  const Block& M(uint32_t j, size_t i) const { return mac[row(j) * size + i]; }
+  Block& K(uint32_t j, size_t i) { return key[row(j) * size + i]; }
+  const Block& K(uint32_t j, size_t i) const { return key[row(j) * size + i]; }
+  const Block* mac_row(uint32_t j) const { return mac.data() + row(j) * size; }
+  Block* key_row(uint32_t j) { return key.data() + row(j) * size; }
+  Block* mac_row(uint32_t j) { return mac.data() + row(j) * size; }
+
+  // Keeps the first `count` elements, in place (no reallocation).
+  void truncate(size_t count);
 
   // Element operations.
   void set(size_t i, const BoolShares& src, size_t si);

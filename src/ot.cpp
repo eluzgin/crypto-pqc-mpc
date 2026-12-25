@@ -462,7 +462,10 @@ std::vector<Block> chi_values(const uint8_t seed[32], size_t count) {
 }  // namespace
 
 namespace {
-Task<void> cot_extend_impl(Protocol& P, OtSetup& S, const std::vector<uint8_t>& choice, BoolShares& out) {
+// With per_peer set, the choice bits are fresh and independent for every peer
+// (and `choice` is ignored); otherwise `choice` is used toward everyone.
+Task<void> cot_extend_impl(Protocol& P, OtSetup& S, size_t m, const std::vector<uint8_t>& choice, BoolShares& out,
+                           std::vector<std::vector<uint8_t>>* per_peer) {
   const uint32_t n = P.parties(), me = P.party();
   // Reserve this call's PRG streams before anything is sent: a run that fails
   // or is abandoned must never reuse them with different choice bits.
@@ -470,7 +473,6 @@ Task<void> cot_extend_impl(Protocol& P, OtSetup& S, const std::vector<uint8_t>& 
   for (uint32_t j = 0; j < n; ++j)
     if (j != me) ++S.extensions[j];
   constexpr size_t kappa = kLambdaBits;
-  const size_t m = choice.size();
   const size_t mw = (m + kappa + 40 + 63) / 64;
   const size_t rows = mw * 64;
   const auto others = P.everyone_else();
@@ -485,7 +487,7 @@ Task<void> cot_extend_impl(Protocol& P, OtSetup& S, const std::vector<uint8_t>& 
     auto& x = xcol[j];
     x.assign(mw, 0);
     prg.fill(x.data(), mw * 8);  // random padding choices (independent per peer)
-    for (size_t i = 0; i < m; ++i) {
+    for (size_t i = 0; i < m && !per_peer; ++i) {
       const uint64_t bit = uint64_t(1) << (i % 64);
       x[i / 64] = (x[i / 64] & ~bit) | (choice[i] ? bit : 0);
     }
@@ -525,7 +527,10 @@ Task<void> cot_extend_impl(Protocol& P, OtSetup& S, const std::vector<uint8_t>& 
 
   // Round 3 (receiver): rows, KOS check values.
   out = BoolShares(n, me, m);
-  out.bit = choice;
+  if (per_peer)
+    per_peer->assign(n, {});
+  else
+    out.bit = choice;
   std::vector<Writer> w3(n);
   for (uint32_t j = 0; j < n; ++j) {
     if (j == me) continue;
@@ -544,6 +549,11 @@ Task<void> cot_extend_impl(Protocol& P, OtSetup& S, const std::vector<uint8_t>& 
     w3[j].raw(xt.w, kBlockBytes);
     w3[j].raw(ttr.w, kBlockBytes);
     for (size_t i = 0; i < m; ++i) out.M(j, i) = t[i];
+    if (per_peer) {
+      auto& pb = (*per_peer)[j];
+      pb.resize(m);
+      for (size_t i = 0; i < m; ++i) pb[i] = uint8_t((xcol[j][i / 64] >> (i % 64)) & 1);
+    }
   }
   auto in3 = co_await P.exchange(make_outbox(w3, others), others);
 
@@ -572,9 +582,21 @@ Task<void> cot_extend_all(Protocol& P, OtSetup& S, const std::vector<uint8_t>& c
   check(S.n == P.parties() && S.me == P.party(), ErrorCode::BadArg, "cot: setup does not match protocol");
   S.require_usable();
   try {
-    co_await cot_extend_impl(P, S, choice, out);
+    co_await cot_extend_impl(P, S, choice.size(), choice, out, nullptr);
   } catch (...) {
     S.retired = true;  // a failed run may have leaked about delta: no further use
+    throw;
+  }
+}
+
+Task<void> cot_extend_random(Protocol& P, OtSetup& S, size_t count, BoolShares& out,
+                             std::vector<std::vector<uint8_t>>& bits) {
+  check(S.n == P.parties() && S.me == P.party(), ErrorCode::BadArg, "cot: setup does not match protocol");
+  S.require_usable();
+  try {
+    co_await cot_extend_impl(P, S, count, {}, out, &bits);
+  } catch (...) {
+    S.retired = true;
     throw;
   }
 }

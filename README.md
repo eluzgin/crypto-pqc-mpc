@@ -130,6 +130,39 @@ tmldsa::PresignProtocol presign(key_share, store);
 The same applies to key generation. `tests/test_preprocess.cpp`
 (`threshold_mldsa_fully_dealer_free`) runs the whole flow for ML-DSA-44.
 
+#### Silent OT (opt-in)
+
+By default the correlated OTs behind every authenticated bit come from the
+IKNP extension, which sends λ bits per OT. A Ferret-style silent extension
+is available and sends about 1 bit per OT:
+
+```cpp
+S->cot_mode = ot::CotMode::Silent;   // every party, before PreprocessProtocol
+// S->lpn = ot::LpnParams::standard();  (the default)
+set_threads(8);                      // optional: worker threads for local work
+```
+
+Measured for ML-DSA-44 at 2 parties on one machine (14 threads), per presign
+attempt: 4.2 GB, 41 s and 289 rounds with IKNP; 0.55 GB, 36 s and 300 rounds
+with silent OT. A refill of 14.6 million OTs takes four rounds and under 1 MB
+per direction. Over a network each round adds one round-trip time: at 50 ms,
+300 rounds add about 15 s per attempt. Peak memory in that test is about
+5 GB of heap (8.6 GB resident) for the two parties together, so roughly
+2.5 GB per party. Most of it is the AND triples that the edaBit conversions
+consume in one evaluation and one silent OT instance (about 0.55 GB per
+party); `Request::chunk` (default 2^20 triples) bounds the working set of
+each triple chunk.
+The leaky-AND check sends 40 bits per triple and peer (`kLeakyCheckBits`,
+the statistical parameter) instead of a λ-bit block; see `docs/DESIGN.md`
+§6 for the argument, which is this library's own and awaits review.
+
+It is opt-in because it adds an assumption: LPN with regular noise. LPN is
+believed to resist quantum attacks, but it is not a standardized assumption
+and attacks on the regular-noise variant are still improving (see Security
+item 2). The default path needs only ML-KEM and hashing. The mode and the
+parameters are not stored in the setup: every party must set them the same
+way on each start.
+
 `examples/demo.cpp` (`build/pqc_mpc_demo 44 3 "message" outdir`) prints timings
 and writes `pk.der`, `msg.bin` and `sig.bin` for external verification.
 
@@ -156,6 +189,8 @@ include/pqc_mpc/
   mldsa.h                   FIPS 204 ML-DSA (keygen/sign/verify + ring arithmetic)
   mlkem.h                   FIPS 203 ML-KEM (for the base OTs)
   ot.h                      ML-KEM base OT, KOS correlated OT extension, GF(2^lambda)
+  silent_ot.h               silent (Ferret-style) correlated OT extension, opt-in
+  parallel.h                worker threads for the heavy local loops
   preprocess.h              dealer-free aBits, AND triples, preprocessed store
   shares.h                  authenticated Boolean (TinyOT) and arithmetic (BDOZ) shares
   dealer.h                  CorrelatedRandomness interface, TrustedDealer
@@ -182,6 +217,17 @@ docs/DESIGN.md              protocol walkthrough, mapping to the paper, security
    in the random-oracle model, under MSIS/MLWE. The MACs are
    information-theoretic. Garbling and openings are hash-based (SHAKE-256) with
    λ-bit labels: build with `PQMPC_LAMBDA_BITS=256` for extra margin.
+   **Assumptions by mode.** In the default mode the preprocessing rests on
+   ML-KEM (MLWE) for the base OTs and on SHA-3-family hashing only. The
+   opt-in silent OT mode adds LPN with regular noise. The parameter sets
+   published with Ferret are no longer considered 128-bit secure: Kim et
+   al. (arXiv 2610.29175, October 2026) estimate about 2^98 and 2^110
+   operations for them. This library's default set (n = 2^24, k = 2^21,
+   2048 noise blocks) is far larger; the same paper's cost formula gives
+   about 2^369 for it against 2^104 for Ferret's main set. That figure is
+   my reading of a recent paper, not an estimator's output and not a
+   quantum analysis, so have a cryptographer confirm the parameters before
+   relying on silent OT, and leave it off if in doubt.
 3. **Transport.** Messages must travel over authenticated, confidential
    channels between every pair of parties (for example PQ hybrid TLS). There is
    no broadcast channel: a cheating party can make some honest parties abort

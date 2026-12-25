@@ -41,18 +41,31 @@ GlobalKeys GlobalKeys::deserialize(Reader& r) {
 
 void BoolShares::set(size_t i, const BoolShares& s, size_t si) {
   bit[i] = s.bit[si];
-  for (uint32_t j = 0; j < n; ++j) {
-    M(j, i) = s.M(j, si);
-    K(j, i) = s.K(j, si);
+  for (size_t r = 0, R = rows(n); r < R; ++r) {
+    mac[r * size + i] = s.mac[r * s.size + si];
+    key[r * size + i] = s.key[r * s.size + si];
   }
 }
 
 void BoolShares::xor_elem(size_t i, const BoolShares& s, size_t si) {
   bit[i] ^= s.bit[si];
-  for (uint32_t j = 0; j < n; ++j) {
-    M(j, i) ^= s.M(j, si);
-    K(j, i) ^= s.K(j, si);
+  for (size_t r = 0, R = rows(n); r < R; ++r) {
+    mac[r * size + i] ^= s.mac[r * s.size + si];
+    key[r * size + i] ^= s.key[r * s.size + si];
   }
+}
+
+void BoolShares::truncate(size_t count) {
+  check(count <= size, ErrorCode::BadArg, "truncate out of range");
+  const size_t R = rows(n);
+  for (size_t r = 1; r < R; ++r) {
+    std::copy(mac.begin() + r * size, mac.begin() + r * size + count, mac.begin() + r * count);
+    std::copy(key.begin() + r * size, key.begin() + r * size + count, key.begin() + r * count);
+  }
+  bit.resize(count);
+  mac.resize(R * count);
+  key.resize(R * count);
+  size = count;
 }
 
 void BoolShares::xor_const(size_t i, bool v, const Block& my_delta) {
@@ -66,9 +79,9 @@ void BoolShares::xor_const(size_t i, bool v, const Block& my_delta) {
 void BoolShares::and_const(size_t i, bool v) {
   if (v) return;
   bit[i] = 0;
-  for (uint32_t j = 0; j < n; ++j) {
-    M(j, i) = Block{};
-    K(j, i) = Block{};
+  for (size_t r = 0, R = rows(n); r < R; ++r) {
+    mac[r * size + i] = Block{};
+    key[r * size + i] = Block{};
   }
 }
 
@@ -96,7 +109,7 @@ BoolShares BoolShares::slice(size_t start, size_t count) const {
   check(start + count <= size, ErrorCode::BadArg, "slice out of range");
   BoolShares r(n, me, count);
   std::copy(bit.begin() + start, bit.begin() + start + count, r.bit.begin());
-  for (uint32_t j = 0; j < n; ++j) {
+  for (size_t j = 0, R = rows(n); j < R; ++j) {
     std::copy(mac.begin() + j * size + start, mac.begin() + j * size + start + count, r.mac.begin() + j * count);
     std::copy(key.begin() + j * size + start, key.begin() + j * size + start + count, r.key.begin() + j * count);
   }
@@ -120,7 +133,7 @@ BoolShares BoolShares::concat(const std::vector<const BoolShares*>& parts) {
   for (auto* p : parts) {
     check(p->n == r.n && p->me == r.me, ErrorCode::BadArg, "concat party mismatch");
     std::copy(p->bit.begin(), p->bit.end(), r.bit.begin() + off);
-    for (uint32_t j = 0; j < r.n; ++j) {
+    for (size_t j = 0, R = rows(r.n); j < R; ++j) {
       std::copy(p->mac.begin() + j * p->size, p->mac.begin() + (j + 1) * p->size, r.mac.begin() + j * total + off);
       std::copy(p->key.begin() + j * p->size, p->key.begin() + (j + 1) * p->size, r.key.begin() + j * total + off);
     }
@@ -140,8 +153,7 @@ void BoolShares::serialize(Writer& w) const {
   w.u32(me);
   w.u64(size);
   w.bits_raw(bit.data(), size);
-  for (uint32_t j = 0; j < n; ++j) {
-    if (j == me) continue;
+  for (size_t j = 0, R = rows(n); j < R; ++j) {  // rows in party order, as in format v1
     w.raw(mac.data() + j * size, size * kBlockBytes);
     w.raw(key.data() + j * size, size * kBlockBytes);
   }
@@ -151,11 +163,11 @@ BoolShares BoolShares::deserialize(Reader& r) {
   uint32_t n = r.u32(), me = r.u32();
   uint64_t size = r.u64();
   check(n >= 2 && n <= 1024 && me < n, ErrorCode::Format, "bad BoolShares header");
-  check(size <= r.remaining() * 8, ErrorCode::Format, "bad BoolShares size");
+  // Every element carries 2 (n - 1) blocks: bound the allocation by the input.
+  check(size <= r.remaining() / (2 * rows(n) * kBlockBytes), ErrorCode::Format, "bad BoolShares size");
   BoolShares s(n, me, size);
   s.bit = r.bits_raw(size);
-  for (uint32_t j = 0; j < n; ++j) {
-    if (j == me) continue;
+  for (size_t j = 0, R = rows(n); j < R; ++j) {
     r.raw(s.mac.data() + j * size, size * kBlockBytes);
     r.raw(s.key.data() + j * size, size * kBlockBytes);
   }

@@ -10,6 +10,8 @@
 #include "pqc_mpc/mlkem.h"
 #include "pqc_mpc/mpc.h"
 #include "pqc_mpc/ot.h"
+#include "pqc_mpc/parallel.h"
+#include "pqc_mpc/silent_ot.h"
 #include "pqc_mpc/preprocess.h"
 #include "pqc_mpc/protocol.h"
 #include "pqc_mpc/random.h"

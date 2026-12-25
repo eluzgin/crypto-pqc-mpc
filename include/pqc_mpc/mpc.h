@@ -38,6 +38,19 @@ Task<std::vector<BoolShares>> gmw_eval(Protocol& P, CorrelatedRandomness& cr, st
                                        std::vector<BoolShares> secret_inputs,
                                        std::vector<std::vector<uint8_t>> public_inputs, size_t simd);
 
+// Several independent circuits evaluated side by side: the AND gates of equal
+// depth in all of them are opened in one round, so the rounds are those of
+// the deepest circuit. Triples are drawn per circuit and level, in job order.
+struct GmwJob {
+  const Circuit* circ = nullptr;
+  std::vector<BoolShares> secret_inputs;
+  std::vector<std::vector<uint8_t>> public_inputs;
+  size_t simd = 0;
+  std::string label;
+};
+Task<std::vector<std::vector<BoolShares>>> gmw_eval_multi(Protocol& P, CorrelatedRandomness& cr,
+                                                          std::vector<GmwJob> jobs);
+
 // Rejection-sampled edaBits uniform in [0, bound] (bound < 2^nbits), as in
 // the paper's edaBit_{<=2eta}: candidates are tested in GMW and only the
 // validity bits are opened.

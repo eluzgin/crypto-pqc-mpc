@@ -20,6 +20,8 @@ add_library(pqc_mpc
   src/mldsa.cpp
   src/mlkem.cpp
   src/ot.cpp
+  src/silent_ot.cpp
+  src/parallel.cpp
   src/preprocess.cpp
   src/shares.cpp
   src/dealer.cpp

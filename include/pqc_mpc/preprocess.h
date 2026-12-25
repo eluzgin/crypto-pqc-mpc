@@ -34,6 +34,8 @@
 // CorrelatedRandomness interface.
 #pragma once
 
+#include <deque>
+
 #include "pqc_mpc/dealer.h"
 #include "pqc_mpc/ot.h"
 #include "pqc_mpc/protocol.h"
@@ -41,6 +43,15 @@
 namespace pqc_mpc::pre {
 
 constexpr uint32_t kRhoBits = 40;  // statistical security parameter
+
+// Width of the per-triple check value in the leaky AND. The check compares
+// shares of (x*y ^ z) * Delta; only kLeakyCheckBits bits of Delta take part,
+// so a wrong triple passes only if the cheater guesses that many bits of the
+// honest parties' Delta in one try (a wrong guess aborts and retires the
+// setup). This is a statistical bound like the bucketing; it shortens no key.
+constexpr uint32_t kLeakyCheckBits = kRhoBits;
+constexpr size_t kLeakyCheckBytes = (kLeakyCheckBits + 7) / 8;
+static_assert(kLeakyCheckBits >= 40 && kLeakyCheckBits <= 64, "leaky AND check width must be 40..64 bits");
 
 // Bucket size for L triples at rho bits of statistical security.
 uint32_t bucket_size(size_t L, uint32_t rho = kRhoBits);
@@ -66,16 +77,22 @@ struct EdaSpec {
 };
 
 // What a PreprocessProtocol run should produce.
+// Triples per bucketing chunk. Each chunk costs a fixed number of rounds
+// (9 with silent OT), so larger chunks mean fewer rounds over a network, at
+// the price of memory: a chunk of L triples holds about 4 * B * L shares
+// (B = bucket_size(L)) of 1 + 32 * n bytes each while it is made.
+constexpr size_t kDefaultChunk = size_t(1) << 20;
+
 struct Request {
   size_t bits = 0, triples = 0;
   std::vector<EdaSpec> edabits;
-  size_t chunk = size_t(1) << 16;  // triples per bucketing chunk
+  size_t chunk = kDefaultChunk;  // triples per bucketing chunk (also caps edaBit chunks)
 };
 
 // Produces edaBits of the requested kinds into `out`, generating the triples
 // and bits it needs internally.
 Task<void> make_edabits(Protocol& P, ot::OtSetup& S, const Bytes& sid, const std::vector<EdaSpec>& specs,
-                        class PreprocessedRandomness& out);
+                        class PreprocessedRandomness& out, size_t chunk = kDefaultChunk);
 
 // A pool of preprocessed material, consumed in request order (all parties
 // make the same requests in the same order, as the protocols guarantee).
@@ -95,11 +112,13 @@ class PreprocessedRandomness : public CorrelatedRandomness {
   // the same global keys (see TrustedDealer::create_with_keys).
   void set_fallback(std::shared_ptr<CorrelatedRandomness> f) { fallback_ = std::move(f); }
 
-  void add_bits(const BoolShares& b);
-  void add_triples(const BoolShares& a, const BoolShares& b, const BoolShares& c);
+  // Material is kept in the chunks it was added in; a chunk is freed as soon
+  // as it is used up, so a store holds only what is still unused.
+  void add_bits(BoolShares b);
+  void add_triples(BoolShares a, BoolShares b, BoolShares c);
   void add_edabits(uint32_t modulus, uint32_t nbits, const ArithShares& v, const std::vector<BoolShares>& bits);
-  size_t bits_available() const { return bits_.size - bits_off_; }
-  size_t triples_available() const { return ta_.size - tri_off_; }
+  size_t bits_available() const { return bits_avail_; }
+  size_t triples_available() const { return tri_avail_; }
   size_t edabits_available(uint32_t modulus, uint32_t nbits) const;
 
   Bytes serialize() const;  // remaining material only
@@ -108,8 +127,15 @@ class PreprocessedRandomness : public CorrelatedRandomness {
  private:
   uint32_t n_, me_;
   GlobalKeys gk_;
-  BoolShares bits_, ta_, tb_, tc_;
-  size_t bits_off_ = 0, tri_off_ = 0;
+  struct Chunk {
+    std::vector<BoolShares> v;  // one vector (bits) or three (triples), same size
+    size_t off = 0;
+  };
+  std::deque<Chunk> bits_, tri_;
+  size_t bits_avail_ = 0, tri_avail_ = 0;
+  static void push(std::deque<Chunk>& q, size_t& avail, std::vector<BoolShares> v);
+  static std::vector<BoolShares> take(std::deque<Chunk>& q, size_t& avail, size_t count, size_t width, uint32_t n,
+                                      uint32_t me);
   struct EdaPool {
     uint32_t modulus, nbits;
     ArithShares value;
@@ -163,7 +189,7 @@ class UsageRecorder : public CorrelatedRandomness {
 class PreprocessProtocol : public Protocol {
  public:
   PreprocessProtocol(std::shared_ptr<ot::OtSetup> setup, Request request);
-  PreprocessProtocol(std::shared_ptr<ot::OtSetup> setup, size_t bits, size_t triples, size_t chunk = size_t(1) << 16);
+  PreprocessProtocol(std::shared_ptr<ot::OtSetup> setup, size_t bits, size_t triples, size_t chunk = kDefaultChunk);
   std::shared_ptr<PreprocessedRandomness> result() const;
 
  protected:
@@ -182,6 +208,7 @@ struct Faults {
   int party = -1;               // which party misbehaves (-1: nobody)
   bool flip_half_and = false;   // flip every half-AND bit sent to the next peer
   int bad_mask_nbits = -1;      // edaBit conversions of this width: arithmetic mask off by one
+  bool corrupt_check = false;   // leaky AND: flip one bit of every check value sent to the next peer
 };
 Faults& faults();
 }  // namespace testing
