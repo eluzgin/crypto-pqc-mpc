@@ -130,6 +130,9 @@ party checks and signs exactly the same bytes.
 
 ## How signing works
 
+For how the key is split and why it is never assembled, see the library
+README, section [Multi-party computation](../README.md#multi-party-computation).
+
 1. **Review.** The coordinator, which is the party that received the request,
    sends the transaction to every party. Each checks its policy and, if
    configured, waits for its operator. Any refusal ends the request.
