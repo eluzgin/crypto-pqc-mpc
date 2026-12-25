@@ -28,6 +28,9 @@ transports them.
 > expensive (see [Security](#security-model-and-limitations)). Do not use it to
 > protect real assets yet.
 
+> **MVP:** [`mvp/`](mvp/README.md) is a separate demo: three networked parties
+> (PQ TLS between them) approve and sign transactions with this library.
+
 ## Build
 
 ```bash
