@@ -51,6 +51,41 @@ class CrHash {
 // 64x64 bit-matrix transpose in place: bit j of a[i] <-> bit i of a[j].
 void transpose64(uint64_t a[64]);
 
+// ------------------------------------------------------- silent OT parameters
+// LPN parameters for the silent (Ferret-style) correlated-OT extension: one
+// instance turns cost() correlated OTs into n() new ones, using a d-local
+// linear code of dimension k and regular noise with one error in each of
+// trees() blocks of 2^log_bin positions.
+//
+// The defaults are deliberately larger than the sets published with Ferret
+// (CCS 2020): Kim et al., "Regular Syndrome Decoding Is Easier Than Previously
+// Estimated" (arXiv 2610.29175, Oct 2026) puts those at about 2^98 and 2^110
+// operations. Their attack costs about 2^(t * (k/n) / ln 2), which is 2^369
+// here (t = 2048, k/n = 1/8) against 2^104 for Ferret's main set. This margin
+// is a heuristic reading of that paper, not the output of an estimator.
+struct LpnParams {
+  uint32_t log_n = 24, log_bin = 13, k = uint32_t(1) << 21, d = 10;
+  size_t n() const { return size_t(1) << log_n; }
+  size_t trees() const { return size_t(1) << (log_n - log_bin); }
+  size_t cost() const { return size_t(k) + trees() * log_bin + kLambdaBits; }
+  void validate() const;  // throws ErrorCode::BadArg
+  static LpnParams standard() { return {}; }
+  // Tiny instance for tests. Offers no security.
+  static LpnParams toy_insecure() { return {15, 6, 4096, 10}; }
+};
+
+// How correlated OTs are produced during preprocessing.
+//  Iknp:   the IKNP extension: lambda bits of traffic per OT; security rests
+//          on the base OTs (ML-KEM) and on hashing only. The default.
+//  Silent: the silent extension: about 1 bit per OT, but it adds the LPN
+//          assumption with regular noise. LPN is believed to resist quantum
+//          attacks, yet it is not a standardized assumption and its concrete
+//          parameters are still moving (see LpnParams), so this is opt-in.
+// All parties must use the same mode and parameters.
+enum class CotMode : uint8_t { Iknp, Silent };
+
+class CotPool;
+
 // ------------------------------------------------------- setup
 mlkem::Level base_ot_kem();  // ML-KEM-768 for lambda = 128, ML-KEM-1024 for 256
 
@@ -75,6 +110,12 @@ class OtSetup {
   // retired setup's MAC keys should be replaced as well.
   bool retired = false;
   void require_usable() const;
+
+  // Run-time configuration and state; none of it is serialized.
+  CotMode cot_mode = CotMode::Iknp;
+  LpnParams lpn;
+  std::shared_ptr<CotPool> pool;   // random correlated OTs of the current run
+  uint64_t silent_instances = 0;   // LPN instances run on this object (statistics)
 
   // Arithmetic MACs (COPE): per modulus m, theta * kbits base OTs per peer in
   // which the key holder's choice bits are the bits of its alpha_t keys.
@@ -105,6 +146,17 @@ Task<std::shared_ptr<OtSetup>> base_ot_setup(Protocol& P, const std::vector<uint
 // Consistency of the choice bits across peers is NOT checked here (see
 // preprocess.h, which does).
 Task<void> cot_extend_all(Protocol& P, OtSetup& S, const std::vector<uint8_t>& choice, BoolShares& out);
+
+// As cot_extend_all, but with fresh random choice bits that are independent
+// for every peer: bits[j][i] is my choice bit toward peer j, out.M(j, i) and
+// out.K(j, i) as above (out.bit is unused). Seeds the silent extension.
+Task<void> cot_extend_random(Protocol& P, OtSetup& S, size_t count, BoolShares& out,
+                             std::vector<std::vector<uint8_t>>& bits);
+
+// Correlated OTs with the same choice bits toward every peer, from whichever
+// extension S.cot_mode selects: the silent one needs S.pool (see silent_ot.h),
+// otherwise this is cot_extend_all.
+Task<void> cot_all(Protocol& P, OtSetup& S, const std::vector<uint8_t>& choice, BoolShares& out);
 
 // Authenticated inputs mod m (MASCOT-style COPE, 1 round): every party inputs
 // a vector of the same length; returns the BDOZ sharing of the sum over parties

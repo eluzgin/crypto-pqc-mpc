@@ -150,13 +150,23 @@ against n−1 malicious parties and post-quantum throughout. `ot.h` and
      opened with MAC checks. The opened values are echoed, which catches a
      party that used different bits with different peers.
    * *Leaky AND:* for each pair, one correlation-robust hash call per MAC key
-     yields both the half-AND bit (shares of x_j·y_i) and the block half-AND
-     (shares of x_j·Φ_i, where Φ_i is a share of y·Δ). Parties publish
-     d = z ⊕ r and echo it. They then check ⊕_i H_i = (xy ⊕ z)·Δ = 0. The
-     check is compressed to one GF(2^λ) element per party with coin-tossed
+     yields both the half-AND bit (shares of x_j·y_i) and the check
+     half-AND (shares of x_j·Φ_i, where Φ_i is a share of y·Δ). Parties
+     publish d = z ⊕ r and echo it. They then check ⊕_i H_i = (xy ⊕ z)·Δ = 0.
+     The check is compressed to one GF(2^λ) element per party with coin-tossed
      coefficients chosen after all messages are fixed, then committed before
      it is opened. A cheater learns a bit of x with probability 1/2 of being
      caught.
+     Only the low `kLeakyCheckBits` (= ρ = 40) bits of Φ_i and of the hash
+     take part, so the check message is 5 bytes per leaky triple and peer,
+     not a λ-bit block. The check then reads (xy ⊕ z)·π(Δ) = 0 for the
+     truncation π: a wrong triple passes only if the cheater cancels π of
+     the honest parties' Δ, one guess of 40 bits that is the same for every
+     triple of the run, and a wrong guess aborts and retires the setup. This
+     is a statistical 2^-40 bound like the bucketing; no key is shortened
+     (the truncated hash still hides the other half, which needs all of Δ).
+     The argument is this library's own and was not checked against the
+     literature; set `kLeakyCheckBits` to 64 for a wider margin.
    * *Bucketing:* a coin-tossed permutation groups the leaky triples into
      buckets of B = ⌈1 + ρ/log2 L⌉ (3 for 2^20 triples, 4 for 2^16). Each bucket
      opens d = y_1 ⊕ y_m and combines (x_1 ⊕ x_m, y_1, z_1 ⊕ z_m ⊕ d·x_m).
@@ -233,8 +243,56 @@ key generation and signature with no dealer at all.
   1.6× margin): 2.2–2.6 min and 6.0 GB. Key generation: 2.2 min, 5.6 GB.
   The fully dealer-free test (`--heavy`) signed on its second attempt in 7 min.
 
-Silent OT, larger batches, multithreading and a hand-tuned C_pre are the
-natural next optimizations.
+Larger batches and a hand-tuned C_pre are the natural next optimizations.
+The numbers above predate the shortened leaky-AND check and the threading;
+see the README and CHANGELOG for current figures.
+
+### 6.2 Silent OT (opt-in, `silent_ot.h`)
+
+Every authenticated bit is one correlated OT with each peer. The IKNP
+extension sends λ bits per OT; with three bits per leaky triple that was
+about three quarters of the triple traffic. `ot::cot_all` is the single
+entry point: with `OtSetup::cot_mode == CotMode::Silent` it serves requests
+from a per-run pool (`CotPool`, opened by `PoolScope`) of *random* correlated
+OTs and turns each into the wanted choice bit by sending one bit
+(derandomization). The pool is refilled by LPN instances in the style of
+Ferret (Yang et al., CCS 2020), per ordered pair of parties:
+
+1. *Noise.* The receiver picks one position α in each of t blocks of 2^b
+   leaves. For each block the sender expands a GGM tree from a fresh seed
+   (one Keccak-p[1600,12] call per node, salted with a run key and the tree
+   number) and the receiver gets, through b OTs made from existing correlated
+   OTs, the XOR of the left and of the right nodes of every level it is
+   entitled to: all leaves but α. A correction block makes the two leaf
+   vectors differ by Δ exactly at α.
+2. *Check.* The receiver sends a fresh seed for coefficients χ and
+   x' = x* + Σ χ_α, where x* packs the choice bits of λ further correlated
+   OTs. Both sides compute Σ χ_i · leaf_i plus the packed OTs; the sender
+   sends a digest of its value and the receiver compares. A sender whose
+   trees are inconsistent passes only by guessing noise positions, which is
+   the leakage Ferret's analysis allows, and here a failed check also
+   retires the setup.
+3. *Code.* Both sides apply the same public 10-local linear code (indices
+   from TurboSHAKE128 under the run key) to k old correlated OTs and add
+   the sparse vectors. Under LPN with regular noise the n results are
+   pseudorandom correlated OTs.
+
+An instance consumes k + t·b + λ OTs and yields n. The first instance of a
+run is paid for by one IKNP call with choice bits that are independent for
+every peer (`cot_extend_random`; with shared bits, colluding peers could
+compare derandomization bits and strip the noise). Later instances are paid
+for by earlier output, and the pool always keeps enough for the next one.
+Nothing of the pool is persisted: a run that ends drops what is left, so
+there is no new state that could be replayed.
+
+*Network shape.* Four rounds per refill and one per request, with small
+messages: for the default parameters a refill sends about 0.9 MB per
+direction and yields 14.6 million OTs. Up to four instances run in one
+refill when the reserve can pay for them.
+
+*Parameters.* `LpnParams::standard()` is n = 2^24, k = 2^21, t = 2048
+(blocks of 2^13), d = 10. These are larger than Ferret's published sets on
+purpose; see §7.
 
 ## 7. Security
 
@@ -257,6 +315,16 @@ See README §Security for the full list. The main points:
   stream with new secrets. Still open: the KOS15 proof gap, a consistency
   check for COPE inputs, and failures that only surface in a later protocol
   (a MAC-checked opening outside preprocessing does not retire the setup).
+* **Silent OT adds LPN.** The default mode needs MLWE (ML-KEM base OTs)
+  and hashing only. `CotMode::Silent` adds LPN with regular noise, which is
+  believed post-quantum but is not standardized, and whose concrete
+  security is still being revised downward: Kim et al. (arXiv 2610.29175)
+  put Ferret's two parameter sets at about 2^98 and 2^110. Their attack
+  costs roughly 2^(t·(k/n)/ln 2); the default set here gives 2^369 by that
+  formula (Ferret's main set: 2^104), and the older ISD-type estimates only
+  grow with t and k. No estimator was run and no quantum analysis exists
+  for that attack, hence opt-in. The mode is not stored in the setup; all
+  parties must configure it identically.
 * **Hashes.** High-volume OT-layer hashing and PRGs use TurboSHAKE128
   (Keccak-p[1600,12], RFC 9861); everything else uses full SHA-3/SHAKE.
 * **Channels and broadcast.** Authenticated, private pairwise channels are

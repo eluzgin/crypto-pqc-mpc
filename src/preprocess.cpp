@@ -6,7 +6,9 @@
 
 #include "pqc_mpc/keccak.h"
 #include "pqc_mpc/mpc.h"
+#include "pqc_mpc/parallel.h"
 #include "pqc_mpc/random.h"
+#include "pqc_mpc/silent_ot.h"
 
 namespace pqc_mpc::pre {
 
@@ -117,13 +119,16 @@ Task<BoolShares> abits_impl(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_
   std::vector<uint8_t> x(total);
   prg.fill(x.data(), total);
   for (auto& b : x) b &= 1;
-  const uint64_t call = S.extensions[me == 0 ? 1 : 0];
+  // Unique per call under one sid: the IKNP stream counter, and for the silent
+  // extension (which does not advance it) the number of OTs served so far.
+  const std::string call =
+      std::to_string(S.extensions[me == 0 ? 1 : 0]) + "." + std::to_string(S.pool ? S.pool->served : 0);
   BoolShares sh;
-  co_await ot::cot_extend_all(P, S, x, sh);
+  co_await ot::cot_all(P, S, x, sh);
 
   // Consistency: open rho random combinations, each masked by one extra bit,
   // and compare the opened values across parties.
-  const Bytes seed = co_await coin_toss(P, sid, "abits/" + std::to_string(call));
+  const Bytes seed = co_await coin_toss(P, sid, "abits/" + call);
   std::vector<uint64_t> sel(count);
   {
     TurboShake128 xof;
@@ -132,10 +137,49 @@ Task<BoolShares> abits_impl(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_
   }
   BoolShares chk(n, me, kRhoBits);
   for (uint32_t c = 0; c < kRhoBits; ++c) chk.set(c, sh, count + c);
-  for (size_t i = 0; i < count; ++i) {
-    const uint64_t s = sel[i];
-    for (uint32_t c = 0; c < kRhoBits; ++c)
-      if ((s >> c) & 1) chk.xor_elem(c, sh, i);
+  {
+    // chk[c] ^= XOR of the bits i whose selector has bit c set. Bucket every
+    // bit by the bytes of its selector first (one XOR per byte instead of one
+    // per set selector bit), then fold the buckets into the combinations.
+    constexpr size_t nby = (kRhoBits + 7) / 8;
+    struct Buckets {
+      std::vector<Block> m, k;
+      std::vector<uint8_t> b;
+    };
+    std::vector<Buckets> bk(threads());
+    parallel_for(count, [&](size_t lo, size_t hi, unsigned th) {
+      auto& t = bk[th];
+      t.m.assign(size_t(n) * nby * 256, Block());
+      t.k.assign(size_t(n) * nby * 256, Block());
+      t.b.assign(nby * 256, 0);
+      for (size_t i = lo; i < hi; ++i) {
+        const uint64_t s = sel[i];
+        for (size_t p = 0; p < nby; ++p) {
+          const size_t v = (s >> (8 * p)) & 255;
+          t.b[p * 256 + v] ^= sh.bit[i];
+          for (uint32_t j = 0; j < n; ++j) {
+            if (j == me) continue;
+            t.m[(j * nby + p) * 256 + v] ^= sh.M(j, i);
+            t.k[(j * nby + p) * 256 + v] ^= sh.K(j, i);
+          }
+        }
+      }
+    });
+    for (auto& t : bk) {
+      if (t.b.empty()) continue;
+      for (uint32_t c = 0; c < kRhoBits; ++c) {
+        const size_t p = c / 8;
+        for (size_t v = 0; v < 256; ++v) {
+          if (!((v >> (c % 8)) & 1)) continue;
+          chk.bit[c] ^= t.b[p * 256 + v];
+          for (uint32_t j = 0; j < n; ++j) {
+            if (j == me) continue;
+            chk.M(j, c) ^= t.m[(j * nby + p) * 256 + v];
+            chk.K(j, c) ^= t.k[(j * nby + p) * 256 + v];
+          }
+        }
+      }
+    }
   }
   const auto opened = co_await open_to_all(P, S.gk, chk);
   co_await echo_check(P, bits_digest(opened), "aBit consistency");
@@ -146,6 +190,7 @@ Task<BoolShares> abits_impl(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_
 // Public entry points: any failure retires the setup (see OtSetup::retired).
 Task<BoolShares> abits(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_t count) {
   S.require_usable();
+  ot::PoolScope scope(S);
   try {
     co_return co_await abits_impl(P, S, sid, count);
   } catch (...) {
@@ -169,52 +214,64 @@ Task<void> leaky_triples_impl(Protocol& P, ot::OtSetup& S, const Bytes& sid, siz
   ab = BoolShares();
   const ot::CrHash H(sid, 1);
 
-  // Half-AND on bits (shares of x_j * y_i) and on blocks (shares of x_j * Phi_i)
-  // share one hash call per key.
-  std::vector<Block> phi(L), G(L);
+  // Half-AND on bits (shares of x_j * y_i) and on check values (shares of
+  // x_j * Phi_i) share one hash call per key. Only the low kLeakyCheckBits of
+  // Phi_i and of the hash take part in the check (see preprocess.h), so each
+  // triple costs that many bits per peer instead of a full block.
+  constexpr size_t CB = kLeakyCheckBytes;
+  constexpr uint64_t CM = kLeakyCheckBits == 64 ? ~uint64_t(0) : (uint64_t(1) << kLeakyCheckBits) - 1;
+  std::vector<uint64_t> phi(L), G(L, 0);
   std::vector<uint8_t> v(L, 0), hb(L);
-  for (size_t i = 0; i < L; ++i) phi[i] = times_delta(y, i, D);
+  for (size_t i = 0; i < L; ++i) phi[i] = times_delta(y, i, D).w[0] & CM;
   std::vector<Writer> w(n);
   for (uint32_t j = 0; j < n; ++j) {
     if (j == me) continue;
-    std::vector<Block> U(L);
-    for (size_t i = 0; i < L; ++i) {
-      Block h0, h1;
-      uint8_t b0, b1;
-      const Block& K = x.K(j, i);
-      H(tweak(i, me, j), K, h0, b0);
-      H(tweak(i, me, j), K ^ D, h1, b1);
-      hb[i] = b0 ^ b1 ^ y.bit[i];
-      v[i] ^= b0;
-      U[i] = h0 ^ h1 ^ phi[i];
-      G[i] ^= h0;
-    }
+    std::vector<uint8_t> U(L * CB);
+    parallel_for(L, [&](size_t lo, size_t hi, unsigned) {
+      for (size_t i = lo; i < hi; ++i) {
+        Block h0, h1;
+        uint8_t b0, b1;
+        const Block& K = x.K(j, i);
+        H(tweak(i, me, j), K, h0, b0);
+        H(tweak(i, me, j), K ^ D, h1, b1);
+        hb[i] = b0 ^ b1 ^ y.bit[i];
+        v[i] ^= b0;
+        const uint64_t u = (h0.w[0] ^ h1.w[0] ^ phi[i]) & CM;
+        std::memcpy(&U[i * CB], &u, CB);
+        G[i] ^= h0.w[0] & CM;
+      }
+    });
     if (testing::faults().party == int(me) && testing::faults().flip_half_and && j == (me + 1) % n)
       for (auto& bb : hb) bb ^= 1;
+    if (testing::faults().party == int(me) && testing::faults().corrupt_check && j == (me + 1) % n)
+      for (size_t i = 0; i < L; ++i) U[i * CB + CB - 1] ^= 1;
     w[j].bits_raw(hb.data(), L);
-    w[j].raw(U.data(), L * kBlockBytes);
+    w[j].raw(U.data(), L * CB);
   }
   auto in = co_await P.exchange(make_outbox(w, others), others);
   for (uint32_t j = 0; j < n; ++j) {
     if (j == me) continue;
     Reader rd(in[j]);
     const auto hj = rd.bits_raw(L);
-    const uint8_t* up = rd.ptr(L * kBlockBytes);
+    const uint8_t* up = rd.ptr(L * CB);
     rd.expect_done();
-    for (size_t i = 0; i < L; ++i) {
-      Block hm, Uj;
-      uint8_t bm;
-      std::memcpy(Uj.w, up + i * kBlockBytes, kBlockBytes);
-      H(tweak(i, j, me), x.M(j, i), hm, bm);
-      v[i] ^= bm ^ (x.bit[i] & hj[i]);
-      G[i] ^= hm ^ masked(x.bit[i], Uj);
-    }
+    parallel_for(L, [&](size_t lo, size_t hi, unsigned) {
+      for (size_t i = lo; i < hi; ++i) {
+        Block hm;
+        uint64_t uj = 0;
+        uint8_t bm;
+        std::memcpy(&uj, up + i * CB, CB);
+        H(tweak(i, j, me), x.M(j, i), hm, bm);
+        v[i] ^= bm ^ (x.bit[i] & hj[i]);
+        G[i] ^= (hm.w[0] ^ (x.bit[i] ? uj : 0)) & CM;
+      }
+    });
   }
 
   // z = x*y (if everyone was honest); publish d = z ^ r and set <z> = <r> ^ d.
   std::vector<uint8_t> d(L);
   for (size_t i = 0; i < L; ++i) {
-    G[i] ^= masked(x.bit[i], phi[i]);
+    if (x.bit[i]) G[i] ^= phi[i];
     d[i] = uint8_t((x.bit[i] & y.bit[i]) ^ v[i] ^ r.bit[i]);
   }
   std::vector<Writer> wd(n);
@@ -232,11 +289,17 @@ Task<void> leaky_triples_impl(Protocol& P, ot::OtSetup& S, const Bytes& sid, siz
   z.xor_public(d, D);
   co_await echo_check(P, bits_digest(d), "leaky AND d");
 
-  // Check: sum_i (G_i ^ z-share * Delta) = (xy ^ z) * Delta must vanish.
+  // Check: sum_i (G_i ^ z-share * Delta) = (xy ^ z) * Delta must vanish, on
+  // the low kLeakyCheckBits; one random combination over GF(2^lambda) covers
+  // all triples.
   const Bytes seed = co_await coin_toss(P, sid, "laand-chi");
   const auto chi = expand_blocks(seed, "laand-chi", L);
   ot::Wide acc;
-  for (size_t i = 0; i < L; ++i) ot::gf_mul_acc(acc, chi[i], G[i] ^ times_delta(z, i, D));
+  for (size_t i = 0; i < L; ++i) {
+    Block g;
+    g.w[0] = G[i] ^ (times_delta(z, i, D).w[0] & CM);
+    ot::gf_mul_acc(acc, chi[i], g);
+  }
   const Block C = ot::gf_reduce(acc);
   uint8_t nonce[32];
   os_random(nonce, 32);
@@ -273,6 +336,7 @@ Task<void> leaky_triples_impl(Protocol& P, ot::OtSetup& S, const Bytes& sid, siz
 Task<void> leaky_triples(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_t L, BoolShares& x, BoolShares& y,
                          BoolShares& z) {
   S.require_usable();
+  ot::PoolScope scope(S);
   try {
     co_await leaky_triples_impl(P, S, sid, L, x, y, z);
   } catch (...) {
@@ -326,6 +390,7 @@ Task<void> and_triples_impl(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_
 Task<void> and_triples(Protocol& P, ot::OtSetup& S, const Bytes& sid, size_t L, BoolShares& a, BoolShares& b,
                        BoolShares& c) {
   S.require_usable();
+  ot::PoolScope scope(S);
   try {
     co_await and_triples_impl(P, S, sid, L, a, b, c);
   } catch (...) {
@@ -574,6 +639,7 @@ Task<void> make_edabits_impl(Protocol& P, ot::OtSetup& S, const Bytes& sid, cons
 Task<void> make_edabits(Protocol& P, ot::OtSetup& S, const Bytes& sid, const std::vector<EdaSpec>& specs,
                         PreprocessedRandomness& out) {
   S.require_usable();
+  ot::PoolScope scope(S);
   try {
     co_await make_edabits_impl(P, S, sid, specs, out);
   } catch (...) {
@@ -776,6 +842,7 @@ std::shared_ptr<PreprocessedRandomness> PreprocessProtocol::result() const {
 
 Task<void> PreprocessProtocol::body() {
   setup_->require_usable();
+  ot::PoolScope scope(*setup_);
   try {
     const Bytes sid = co_await agree_session_id(*this, "preprocess");
     auto out = std::make_shared<PreprocessedRandomness>(parties(), party(), setup_->gk);

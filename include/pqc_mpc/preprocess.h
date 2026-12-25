@@ -42,6 +42,15 @@ namespace pqc_mpc::pre {
 
 constexpr uint32_t kRhoBits = 40;  // statistical security parameter
 
+// Width of the per-triple check value in the leaky AND. The check compares
+// shares of (x*y ^ z) * Delta; only kLeakyCheckBits bits of Delta take part,
+// so a wrong triple passes only if the cheater guesses that many bits of the
+// honest parties' Delta in one try (a wrong guess aborts and retires the
+// setup). This is a statistical bound like the bucketing; it shortens no key.
+constexpr uint32_t kLeakyCheckBits = kRhoBits;
+constexpr size_t kLeakyCheckBytes = (kLeakyCheckBits + 7) / 8;
+static_assert(kLeakyCheckBits >= 40 && kLeakyCheckBits <= 64, "leaky AND check width must be 40..64 bits");
+
 // Bucket size for L triples at rho bits of statistical security.
 uint32_t bucket_size(size_t L, uint32_t rho = kRhoBits);
 
@@ -182,6 +191,7 @@ struct Faults {
   int party = -1;               // which party misbehaves (-1: nobody)
   bool flip_half_and = false;   // flip every half-AND bit sent to the next peer
   int bad_mask_nbits = -1;      // edaBit conversions of this width: arithmetic mask off by one
+  bool corrupt_check = false;   // leaky AND: flip one bit of every check value sent to the next peer
 };
 Faults& faults();
 }  // namespace testing

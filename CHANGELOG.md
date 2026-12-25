@@ -1,5 +1,55 @@
 # Changelog
 
+## Unreleased: silent OT and threading (branch `performance`)
+
+### Added
+- **Silent OT extension (opt-in).** `ot::CotMode::Silent` on the `OtSetup`
+  makes preprocessing take its correlated OTs from a Ferret-style silent
+  extension (`silent_ot.h`): GGM-tree single-point OTs with a malicious
+  consistency check, then a public local linear code (LPN with regular
+  noise). About 1 bit of traffic per OT instead of λ; four rounds per refill
+  of 14.6 million OTs. The default stays `CotMode::Iknp`.
+- **Conservative LPN parameters.** `LpnParams::standard()` is n = 2^24,
+  k = 2^21, 2048 noise blocks: well above Ferret's published sets, which a
+  2026 attack puts below 128 bits.
+- **Worker threads.** `parallel_for` / `set_threads` (`parallel.h`), used by
+  the silent extension, the leaky-AND hashing and the aBit consistency check.
+- `ot::cot_extend_random` (IKNP with choice bits independent per peer) and
+  `ot::cot_all` (the mode switch).
+
+### Changed
+- The aBit consistency check buckets bits by selector byte before folding:
+  about a quarter of the block XORs, and threaded.
+- The heavy test now has two variants, IKNP and silent OT.
+- **Shorter leaky-AND check.** The per-triple check value is
+  `kLeakyCheckBits` = 40 bits (5 bytes) per peer instead of a λ-bit block.
+  Soundness becomes a statistical 2^-40 bound (one guess of 40 bits of the
+  honest Δ for the whole run; a wrong guess aborts and retires the setup),
+  the same level as the bucketing. No key length or assumption changes.
+  The argument is in `docs/DESIGN.md` §6 and has not been checked against
+  the literature; the constant can be raised to 64.
+- New fault hook `corrupt_check` and test
+  `leaky_and_check_catches_corrupt_check_value`.
+
+### Measured (ML-DSA-44, 2 parties, one machine)
+| Per presign attempt | Traffic | Time |
+|---|---|---|
+| Before this branch (IKNP, single-threaded) | 6.0 GB | 120 s |
+| IKNP with threading and the faster aBit check | 6.0 GB | 57 s |
+| Silent OT | 1.6 GB | 51 s |
+| IKNP, with the shorter leaky-AND check | 5.0 GB | 59 s |
+| Silent OT, with the shorter leaky-AND check | 0.63 GB | 53 s |
+
+Key generation preprocessing with silent OT and the shorter check: 0.59 GB,
+54 s (was 5.6 GB, 116 s); with IKNP: 4.7 GB, 54 s.
+One silent instance alone: 12.6M OTs per direction in 1.4 s and 73 MB, of
+which 68 MB is the one-time IKNP bootstrap of a run.
+
+### Not changed
+- Serialization formats. The silent pool is per run and never stored.
+- Silent OT rests on LPN, which is not a standardized assumption; see README
+  Security item 2 before enabling it.
+
 ## Unreleased: review fixes (branch `improvements`)
 
 From a correctness review of the dealer-free layer.

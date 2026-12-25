@@ -1,5 +1,6 @@
 // Dealer-free preprocessing: ML-KEM, base OT, OT extension, aBits, triples.
 #include <chrono>
+#include <thread>
 
 #include "test.h"
 
@@ -262,6 +263,33 @@ TEST_CASE(leaky_and_check_catches_cheating) {
   REQUIRE_THROWS_CODE(pre::PreprocessProtocol(burned, 0, 10, 10), ErrorCode::State);
 }
 
+TEST_CASE(leaky_and_check_catches_corrupt_check_value) {
+  // The check value is kLeakyCheckBits wide; a flipped bit in it must still
+  // abort the run (it shows whenever the receiver's x bit is 1).
+  const uint32_t n = 3;
+  auto setups = run_setup(n);
+  pre::testing::Faults f;
+  f.party = 1;
+  f.corrupt_check = true;
+  pre::testing::faults() = f;
+  bool aborted = false;
+  std::string what;
+  try {
+    run_preprocess(setups, 0, 500, 500);
+  } catch (const Error& e) {
+    aborted = e.code() == ErrorCode::Abort;
+    what = e.what();
+  }
+  pre::testing::faults() = {};
+  REQUIRE(aborted);
+  REQUIRE(what.find("triple check failed") != std::string::npos);
+  REQUIRE(setups[0]->retired || setups[2]->retired);
+  // Honest runs still pass, and the triples are correct (checked elsewhere too).
+  auto fresh = run_setup(n);
+  run_preprocess(fresh, 0, 500, 500);
+  REQUIRE(pre::kLeakyCheckBytes * 8 >= pre::kRhoBits);
+}
+
 TEST_CASE(gmw_and_garbling_on_dealer_free_material) {
   const uint32_t n = 3;
   const size_t C = 64;
@@ -439,7 +467,170 @@ TEST_CASE(edabit_checks_catch_inconsistent_masks) {
 }
 
 // Minutes and several GB per signing attempt: run with --heavy (ctest -L heavy).
-HEAVY_TEST_CASE(threshold_mldsa_fully_dealer_free) {
+namespace {
+void use_silent(std::vector<std::shared_ptr<ot::OtSetup>>& setups, const ot::LpnParams& prm) {
+  for (auto& s : setups) {
+    s->cot_mode = ot::CotMode::Silent;
+    s->lpn = prm;
+  }
+}
+}  // namespace
+
+TEST_CASE(silent_ot_correlation) {
+  const uint32_t n = 3;
+  auto setups = run_setup(n);
+  use_silent(setups, ot::LpnParams::toy_insecure());
+  // Three requests, more than one instance yields: several refills, and the
+  // later instances are paid for by the output of the earlier ones.
+  const size_t m = 30000, calls = 3;
+  std::vector<std::vector<BoolShares>> out(n, std::vector<BoolShares>(calls));
+  std::vector<uint32_t> rounds(n);
+  for (unsigned th : {1u, 4u}) {
+    set_threads(th);
+    run_fn(n, [&](uint32_t i, Protocol& P) -> Task<void> {
+      ot::PoolScope scope(*setups[i]);
+      Prg prg;
+      for (size_t c = 0; c < calls; ++c) {
+        std::vector<uint8_t> x(m);
+        for (auto& b : x) b = prg.bit();
+        co_await ot::cot_all(P, *setups[i], x, out[i][c]);
+      }
+      rounds[i] = P.rounds();
+    });
+    for (size_t c = 0; c < calls; ++c)
+      for (uint32_t i = 0; i < n; ++i)
+        for (uint32_t j = 0; j < n; ++j) {
+          if (i == j) continue;
+          for (size_t k = 0; k < m; ++k)
+            REQUIRE(out[i][c].M(j, k) == (out[j].at(c).K(i, k) ^ masked(out[i][c].bit[k], setups[j]->gk.delta)));
+        }
+  }
+  set_threads(std::max(1u, std::thread::hardware_concurrency()));
+  for (auto& s : setups) REQUIRE(s->silent_instances >= 4 && !s->retired && !s->pool);
+  // The IKNP stream counter moved once per run (the bootstrap), in step.
+  REQUIRE(setups[0]->extensions[1] == 2 && setups[1]->extensions[0] == 2);
+  std::printf("    %zu OTs x %zu calls in %u rounds\n", m, calls, rounds[0]);
+  // Without the mode switch the same call is the IKNP extension.
+  for (auto& s : setups) s->cot_mode = ot::CotMode::Iknp;
+  run_fn(n, [&](uint32_t i, Protocol& P) -> Task<void> {
+    ot::PoolScope scope(*setups[i]);
+    std::vector<uint8_t> x(100, 1);
+    co_await ot::cot_all(P, *setups[i], x, out[i][0]);
+  });
+  REQUIRE(setups[0]->extensions[1] == 3);
+}
+
+TEST_CASE(silent_ot_check_catches_bad_sender) {
+  const uint32_t n = 2;
+  auto setups = run_setup(n);
+  use_silent(setups, ot::LpnParams::toy_insecure());
+  ot::testing::silent_faults() = {1, true};
+  bool aborted = false;
+  try {
+    run_fn(n, [&](uint32_t i, Protocol& P) -> Task<void> {
+      ot::PoolScope scope(*setups[i]);
+      BoolShares sh;
+      co_await ot::cot_all(P, *setups[i], std::vector<uint8_t>(1000, 0), sh);
+    });
+  } catch (const Error& e) {
+    aborted = e.code() == ErrorCode::Abort;
+  }
+  ot::testing::silent_faults() = {};
+  REQUIRE(aborted);
+  REQUIRE(setups[0]->retired);
+  REQUIRE_THROWS_CODE(pre::PreprocessProtocol(setups[0], 0, 10, 10), ErrorCode::State);
+  // Bad parameters are refused before anything is sent.
+  auto fresh = run_setup(n);
+  ot::LpnParams bad = ot::LpnParams::toy_insecure();
+  bad.k = 1u << 15;  // the instance would not pay for itself
+  use_silent(fresh, bad);
+  REQUIRE_THROWS_CODE(run_preprocess(fresh, 10, 0, 10), ErrorCode::BadArg);
+}
+
+TEST_CASE(dealer_free_material_on_silent_ot) {
+  for (uint32_t n : {2u, 3u}) {
+    const size_t nb = 300, nt = 5000;
+    uint64_t iknp_bytes = 0, bytes = 0;
+    {
+      auto ref = run_setup(n);
+      run_preprocess(ref, nb, nt, 2000, &iknp_bytes);
+    }
+    auto setups = run_setup(n, {mldsa::Q});
+    use_silent(setups, ot::LpnParams::toy_insecure());
+    auto stores = run_preprocess(setups, nb, nt, 2000, &bytes);
+    std::printf("    n=%u: %.2f MB with silent OT, %.2f MB with IKNP\n", n, double(bytes) / 1e6, double(iknp_bytes) / 1e6);
+    REQUIRE(bytes < iknp_bytes);
+    for (auto& s : setups) REQUIRE(s->silent_instances > 0 && !s->pool);
+    std::vector<std::vector<uint8_t>> A(n), B(n), C(n), R(n);
+    run_fn(n, [&](uint32_t i, Protocol& P) -> Task<void> {
+      auto& st = *stores[i];
+      BoolShares a, b, c;
+      st.and_triples("t", nt, a, b, c);
+      BoolShares r = st.random_bits("r", nb);
+      A[i] = co_await open_to_all(P, st.global_keys(), a);
+      B[i] = co_await open_to_all(P, st.global_keys(), b);
+      C[i] = co_await open_to_all(P, st.global_keys(), c);
+      R[i] = co_await open_to_all(P, st.global_keys(), r);
+    });
+    size_t ones = 0;
+    for (size_t k = 0; k < nt; ++k) {
+      REQUIRE(C[0][k] == (A[0][k] & B[0][k]));
+      ones += A[0][k];
+    }
+    REQUIRE(ones > nt / 3 && ones < 2 * nt / 3);
+    for (uint32_t i = 1; i < n; ++i) REQUIRE(A[i] == A[0] && C[i] == C[0] && R[i] == R[0]);
+    // edaBits on top of silent OTs, opened and compared in both domains.
+    std::vector<std::unique_ptr<pre::PreprocessProtocol>> pp;
+    std::vector<Protocol*> ps;
+    pre::Request rq;
+    rq.edabits.push_back({mldsa::Q, 23, 40});
+    for (auto& s : setups) {
+      pp.push_back(std::make_unique<pre::PreprocessProtocol>(s, rq));
+      ps.push_back(pp.back().get());
+    }
+    run_local(ps);
+    for (auto& s : setups) REQUIRE(!s->retired);
+  }
+}
+
+// One real-size instance: the numbers that matter over a network.
+SLOW_TEST_CASE(silent_ot_standard_parameters) {
+  const uint32_t n = 2;
+  auto setups = run_setup(n);
+  use_silent(setups, ot::LpnParams::standard());
+  const size_t m = size_t(1) << 20, calls = 12;
+  std::vector<BoolShares> last(n);
+  std::vector<uint32_t> rounds(n);
+  auto t0 = std::chrono::steady_clock::now();
+  std::vector<std::unique_ptr<t::FnProtocol>> v;
+  std::vector<Protocol*> ps;
+  for (uint32_t i = 0; i < n; ++i) {
+    v.push_back(std::make_unique<t::FnProtocol>(n, i, [&, i](Protocol& P) -> Task<void> {
+      ot::PoolScope scope(*setups[i]);
+      Prg prg;
+      for (size_t c = 0; c < calls; ++c) {
+        std::vector<uint8_t> x(m);
+        prg.fill(x.data(), m);
+        for (auto& b : x) b &= 1;
+        co_await ot::cot_all(P, *setups[i], x, last[i]);
+      }
+      rounds[i] = P.rounds();
+    }));
+    ps.push_back(v.back().get());
+  }
+  const uint64_t bytes = run_local(ps);
+  const double total = double(m * calls);
+  std::printf("    %.0fM OTs per direction: %.1fs (%u threads), %.1f MB = %.2f bits per OT, %u rounds, %llu instance(s)\n",
+              total / 1e6, since(t0), threads(), double(bytes) / 1e6, double(bytes) * 8 / (2 * total), rounds[0],
+              static_cast<unsigned long long>(setups[0]->silent_instances));
+  for (size_t k = 0; k < m; ++k) {
+    REQUIRE(last[0].M(1, k) == (last[1].K(0, k) ^ masked(last[0].bit[k], setups[1]->gk.delta)));
+    REQUIRE(last[1].M(0, k) == (last[0].K(1, k) ^ masked(last[1].bit[k], setups[0]->gk.delta)));
+  }
+}
+
+namespace {
+void dealer_free_signing(ot::CotMode mode) {
   const auto L = tmldsa::Level::ML_DSA_44;
   const uint32_t n = 2;
   const auto& tp = tmldsa::tparams(L);
@@ -474,6 +665,7 @@ HEAVY_TEST_CASE(threshold_mldsa_fully_dealer_free) {
 
   // 2. Dealer-free from here on: no TrustedDealer, no fallback.
   auto setups = run_setup(n, {mldsa::Q, tp.p});
+  for (auto& s : setups) s->cot_mode = mode;
   auto prep = [&](const pre::Request& r) {
     auto t1 = std::chrono::steady_clock::now();
     std::vector<std::unique_ptr<pre::PreprocessProtocol>> pp;
@@ -524,3 +716,7 @@ HEAVY_TEST_CASE(threshold_mldsa_fully_dealer_free) {
   }
   REQUIRE(mldsa::verify(L, pk, msg.data(), msg.size(), sig));
 }
+}  // namespace
+
+HEAVY_TEST_CASE(threshold_mldsa_fully_dealer_free) { dealer_free_signing(ot::CotMode::Iknp); }
+HEAVY_TEST_CASE(threshold_mldsa_fully_dealer_free_silent_ot) { dealer_free_signing(ot::CotMode::Silent); }
