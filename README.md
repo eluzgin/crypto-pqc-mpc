@@ -28,6 +28,101 @@ transports them.
 > expensive (see [Security](#security-model-and-limitations)). Do not use it to
 > protect real assets yet.
 
+> **MVP:** [`mvp/`](mvp/README.md) is a separate demo: three networked parties
+> (PQ TLS between them) approve and sign transactions with this library.
+
+## Multi-party computation
+
+The full private key is never assembled: not when it is created, not when
+signing, and not on any machine. Each party holds only its own share, and
+every step works on shares.
+
+### How the key is split
+
+An ML-DSA private key is mainly two short secret vectors, **s** (s₁ in FIPS
+204) and **e** (s₂), with small coefficients. The public key comes from
+**t = A·s + e**, where A is a public matrix derived from a random seed.
+
+The library uses **additive sharing**. Each party *i* holds a value sᵢ, and
+the key is their sum:
+
+    s = s₁ + s₂ + … + sₙ (mod q)
+
+Any n − 1 shares together reveal nothing about s, because the missing share
+could be any value. Each share carries a **MAC** that the other parties can
+check, which catches a party that lies about its share during a computation.
+
+A party's `KeyShare` holds:
+- its shares of s and e, both mod q and mod a small prime p (used for the bound
+  checks);
+- its shares of their low bits;
+- its MAC keys;
+- the public values: the public key and t.
+
+Two points matter here:
+
+- **The key is born split.** Nobody generates a key and then cuts it up. In
+  distributed key generation the parties jointly draw random shared values in
+  the right small range and turn them into shares of s and e. Each party adds
+  its own randomness and sees only its own share. They then compute shares of
+  t = A·s + e. A is public, so this is local arithmetic on shares, and only t
+  is revealed. t is public to the signers. That includes its low bits t0,
+  which a normal ML-DSA secret key keeps, but the security of ML-DSA does not
+  depend on keeping t0 secret.
+- **It is n-of-n, not a threshold scheme.** Every party is needed for every
+  signature. Losing one share loses the key (there is no backup or resharing
+  yet). All n parties together could add up their shares; no scheme can
+  prevent that.
+
+### How a signature is made without the key
+
+A normal ML-DSA signer:
+1. picks a random mask **y** and computes **w = A·y**;
+2. derives the challenge **c** from the message and the high bits of w;
+3. computes **z = y + c·s**;
+4. rejects and starts over if z or a related value is too large;
+5. otherwise outputs (c, z, hint).
+
+Step 4 is the hard part for MPC. A rejected z leaks information about s, so it
+must never be revealed, and the check has to run on secret values. Triptych
+does every step on shares:
+
+| Step | How it runs on shares |
+|---|---|
+| Random y | Generated jointly as a sharing; nobody knows y. |
+| w = A·y | Local: A is public, so each party multiplies its own share. |
+| High bits of w, bound-check values | A Boolean circuit evaluated jointly on shares (C_pre, GMW, in presign). |
+| The accept/reject decision | A garbled circuit prepared in presign (C_post) and evaluated in the online phase. |
+| c, then z = y + c·s | Once c is known, each party computes zᵢ = yᵢ + c·sᵢ locally from its own shares. |
+| Revealing z | Only if the circuit accepts. Party 0 can decrypt z only from an accepting output. On a rejection z stays hidden and the presignature is discarded. |
+
+The only values ever revealed are the public parts of the final signature,
+plus masked values that look random. The other parties check the result (the
+output string, the bounds and the final signature), so a party that cheats
+makes the attempt abort instead of producing a bad signature or leaking the
+key.
+
+That is why signing is split into presign and online. Presign does the
+expensive work on shares and does not depend on the message; the online phase
+is 4 rounds and takes milliseconds of computation.
+
+### The guarantee and its limits
+
+- **What the paper proves:** even if up to n − 1 of the n parties are corrupt
+  and actively cheat, they learn nothing about the honest party's share beyond
+  the final signature. Cheating is caught by the MACs and the run aborts.
+- **No trusted dealer needed.** `TrustedDealer` exists for tests and for dry
+  runs that only count how much preprocessed material a protocol needs (its
+  output is thrown away). Real setup, key generation and signing use the
+  dealer-free protocols (see Dealer-free preprocessing).
+- **Caveats:**
+  - The paper's proof is for classical attackers, not a quantum-specific
+    (QROM) proof.
+  - The code has not been audited, is not constant-time, and its preprocessing
+    has open review items (see Security model and limitations).
+  - Cheating is detected but not attributed: the run aborts without naming the
+    cheater.
+
 ## Build
 
 ```bash
