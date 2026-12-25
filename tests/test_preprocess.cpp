@@ -212,6 +212,41 @@ TEST_CASE(bucket_sizes) {
   REQUIRE(pre::bucket_size(4096) == 5);
 }
 
+// The store keeps material in the chunks it was added in, hands it out in
+// order across chunk boundaries, and saves only what is unused.
+TEST_CASE(store_chunks_in_order_and_serialize) {
+  auto dealer = TrustedDealer::create(2, {});
+  auto ep = dealer->endpoint(0);
+  auto same = [](const BoolShares& x, const BoolShares& y) { return x.bit == y.bit && x.mac == y.mac && x.key == y.key; };
+  pre::PreprocessedRandomness st(2, 0, ep->global_keys());
+  std::vector<BoolShares> A, B, C;
+  for (size_t sz : {5, 7, 4}) {
+    BoolShares a, b, c;
+    ep->and_triples("t" + std::to_string(sz), sz, a, b, c);
+    A.push_back(a), B.push_back(b), C.push_back(c);
+    st.add_triples(a, b, c);
+  }
+  st.add_bits(ep->random_bits("r9", 9));
+  st.add_bits(ep->random_bits("r3", 3));
+  const BoolShares RA = BoolShares::concat({&A[0], &A[1], &A[2]}), RC = BoolShares::concat({&C[0], &C[1], &C[2]});
+  REQUIRE(st.triples_available() == 16 && st.bits_available() == 12);
+  BoolShares a, b, c;
+  st.and_triples("x", 3, a, b, c);  // inside chunk 0
+  REQUIRE(same(a, RA.slice(0, 3)) && same(c, RC.slice(0, 3)));
+  st.and_triples("x", 6, a, b, c);  // rest of chunk 0 and part of chunk 1
+  REQUIRE(same(a, RA.slice(3, 6)) && same(c, RC.slice(3, 6)));
+  REQUIRE(st.triples_available() == 7);
+  auto st2 = pre::PreprocessedRandomness::deserialize(st.serialize());
+  REQUIRE(st2->triples_available() == 7 && st2->bits_available() == 12);
+  st2->and_triples("x", 7, a, b, c);  // everything left, across the boundary
+  REQUIRE(same(a, RA.slice(9, 7)) && same(c, RC.slice(9, 7)));
+  REQUIRE(st2->triples_available() == 0);
+  REQUIRE_THROWS_CODE(st2->and_triples("x", 1, a, b, c), ErrorCode::State);
+  st.and_triples("x", 7, a, b, c);  // the original store is unaffected
+  REQUIRE(same(a, RA.slice(9, 7)));
+  REQUIRE(st2->random_bits("r", 12).size == 12 && st2->bits_available() == 0);
+}
+
 TEST_CASE(dealer_free_bits_and_triples) {
   for (uint32_t n : {2u, 3u}) {
     auto setups = run_setup(n);
@@ -288,6 +323,106 @@ TEST_CASE(leaky_and_check_catches_corrupt_check_value) {
   auto fresh = run_setup(n);
   run_preprocess(fresh, 0, 500, 500);
   REQUIRE(pre::kLeakyCheckBytes * 8 >= pre::kRhoBits);
+}
+
+TEST_CASE(gmw_eval_multi_shares_rounds) {
+  // Three circuits of different depth and batch size, evaluated together:
+  // correct outputs, and the rounds are those of the deepest circuit.
+  const uint32_t n = 3;
+  Builder b1;
+  auto x1 = b1.secrets(16), y1 = b1.secrets(16);
+  b1.output(b1.add(x1, y1, 16));
+  Builder b2;
+  auto x2 = b2.secrets(8), y2 = b2.secrets(8);
+  b2.output(b2.less_than(x2, y2));
+  Builder b3;
+  auto x3 = b3.secrets(1), y3 = b3.secrets(1);
+  b3.output(b3.AND(x3[0], y3[0]));
+  const Circuit c1 = b1.finish(), c2 = b2.finish(), c3 = b3.finish();
+  const std::vector<const Circuit*> cs = {&c1, &c2, &c3};
+  const std::vector<size_t> simd = {50, 120, 7};
+  const std::vector<uint32_t> width = {16, 8, 1};
+  Prg prg;
+  std::vector<std::vector<uint32_t>> xv(3), yv(3);
+  for (size_t k = 0; k < 3; ++k)
+    for (size_t i = 0; i < simd[k]; ++i) {
+      xv[k].push_back(prg.uniform(1u << width[k]));
+      yv[k].push_back(prg.uniform(1u << width[k]));
+    }
+  auto dealer = TrustedDealer::create(n, {mldsa::Q});
+  std::vector<std::vector<std::vector<uint8_t>>> got(n);
+  std::vector<uint32_t> rounds(n);
+  run_fn(n, [&](uint32_t me, Protocol& P) -> Task<void> {
+    auto cr = dealer->endpoint(me);
+    const GlobalKeys& gk = cr->global_keys();
+    std::vector<GmwJob> jobs;
+    for (size_t k = 0; k < 3; ++k) {
+      GmwJob j{cs[k], {}, {}, simd[k], "multi/" + std::to_string(k)};
+      for (int which = 0; which < 2; ++which)
+        for (uint32_t bit = 0; bit < width[k]; ++bit) {
+          const auto& vals = which ? yv[k] : xv[k];
+          BoolShares r = cr->random_bits("in/" + std::to_string(k) + "/" + std::to_string(which) + "/" +
+                                             std::to_string(bit), simd[k]);
+          auto rv = co_await open_to_all(P, gk, r);
+          std::vector<uint8_t> diff(simd[k]);
+          for (size_t i = 0; i < simd[k]; ++i) diff[i] = rv[i] ^ ((vals[i] >> bit) & 1);
+          r.xor_public(diff, gk.delta);
+          j.secret_inputs.push_back(std::move(r));
+        }
+      jobs.push_back(std::move(j));
+    }
+    const uint32_t r0 = P.rounds();
+    auto outs = co_await gmw_eval_multi(P, *cr, std::move(jobs));
+    rounds[me] = P.rounds() - r0;
+    for (auto& o : outs) {
+      std::vector<const BoolShares*> parts;
+      for (auto& x : o) parts.push_back(&x);
+      got[me].push_back(co_await open_to_all(P, gk, BoolShares::concat(parts)));
+    }
+  });
+  const size_t deepest = std::max({c1.and_depth(), c2.and_depth(), c3.and_depth()});
+  std::printf("    depths %zu, %zu, %zu: %u rounds together\n", c1.and_depth(), c2.and_depth(), c3.and_depth(),
+              rounds[0]);
+  REQUIRE(rounds[0] == deepest);
+  for (size_t i = 0; i < simd[0]; ++i) {
+    uint32_t v = 0;
+    for (int k = 0; k < 16; ++k) v |= uint32_t(got[0][0][k * simd[0] + i]) << k;
+    REQUIRE(v == ((xv[0][i] + yv[0][i]) & 0xffff));
+  }
+  for (size_t i = 0; i < simd[1]; ++i) REQUIRE(got[0][1][i] == (xv[1][i] < yv[1][i]));
+  for (size_t i = 0; i < simd[2]; ++i) REQUIRE(got[0][2][i] == (xv[2][i] & yv[2][i]));
+  REQUIRE(got[1] == got[0] && got[2] == got[0]);
+  REQUIRE(dealer->pending_requests() == 0);
+}
+
+TEST_CASE(triple_chunk_round_count) {
+  // Rounds per bucketing chunk, measured as the difference between runs with
+  // one and three chunks (same OT mode, so the OT rounds cancel except the
+  // per-call ones). 9 with silent OT, IKNP adds its own extension rounds.
+  const uint32_t n = 3;
+  for (auto mode : {ot::CotMode::Silent, ot::CotMode::Iknp}) {
+    auto count = [&](size_t chunks) {
+      auto setups = run_setup(n);
+      for (auto& s : setups) {
+        s->cot_mode = mode;
+        s->lpn = ot::LpnParams::toy_insecure();
+      }
+      std::vector<std::unique_ptr<pre::PreprocessProtocol>> pp;
+      std::vector<Protocol*> ps;
+      for (auto& s : setups) {
+        pp.push_back(std::make_unique<pre::PreprocessProtocol>(s, 0, 300 * chunks, 300));
+        ps.push_back(pp.back().get());
+      }
+      run_local(ps);
+      return pp[0]->rounds();
+    };
+    const uint32_t one = count(1), three = count(3);
+    const uint32_t per = (three - one) / 2;
+    std::printf("    %s: %u rounds for one chunk, %u per further chunk\n",
+                mode == ot::CotMode::Silent ? "silent" : "IKNP", one, per);
+    if (mode == ot::CotMode::Silent) REQUIRE(per == 9);
+    REQUIRE(per <= 12);
+  }
 }
 
 TEST_CASE(gmw_and_garbling_on_dealer_free_material) {
@@ -675,7 +810,7 @@ void dealer_free_signing(ot::CotMode mode) {
       ps.push_back(pp.back().get());
     }
     const uint64_t bytes = run_local(ps);
-    std::printf("    preprocessing: %.1fs, %.0f MB\n", since(t1), double(bytes) / 1e6);
+    std::printf("    preprocessing: %.1fs, %.0f MB, %u rounds\n", since(t1), double(bytes) / 1e6, pp[0]->rounds());
     std::vector<std::shared_ptr<pre::PreprocessedRandomness>> out;
     for (auto& p : pp) out.push_back(p->result());
     return out;

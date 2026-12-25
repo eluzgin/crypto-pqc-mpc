@@ -141,17 +141,60 @@ inline void wide_xor(Wide& a, const Wide& b) {
   for (size_t i = 0; i < 2 * W; ++i) a.w[i] ^= b.w[i];
 }
 
-void append(CotPool& pool, uint32_t j, std::vector<Block>& K, std::vector<Block>& M, std::vector<uint8_t>& x) {
-  auto& pp = pool.peer[j];
-  pp.K.erase(pp.K.begin(), pp.K.begin() + std::ptrdiff_t(pool.pos));
-  pp.M.erase(pp.M.begin(), pp.M.begin() + std::ptrdiff_t(pool.pos));
-  pp.x.erase(pp.x.begin(), pp.x.begin() + std::ptrdiff_t(pool.pos));
-  pp.K.insert(pp.K.end(), K.begin(), K.end());
-  pp.M.insert(pp.M.end(), M.begin(), M.end());
-  pp.x.insert(pp.x.end(), x.begin(), x.end());
-  std::vector<Block>().swap(K);
-  std::vector<Block>().swap(M);
-  std::vector<uint8_t>().swap(x);
+// Adds one segment of `len` entries per peer (moved in, not copied).
+void add_segment(CotPool& pool, uint32_t me, size_t len, std::vector<std::vector<Block>>& K,
+                 std::vector<std::vector<Block>>& M, std::vector<std::vector<uint8_t>>& x) {
+  for (uint32_t j = 0; j < pool.peer.size(); ++j) {
+    if (j == me) continue;
+    check(K[j].size() == len && M[j].size() == len && x[j].size() == len, ErrorCode::State, "silent ot: segment size");
+    pool.peer[j].push_back(CotPool::Segment{std::move(K[j]), std::move(M[j]), std::move(x[j])});
+  }
+  pool.seg_len.push_back(len);
+  pool.avail += len;
+}
+
+// Hands out the next `cnt` entries in order: f(j, offset, segment, start, len)
+// is called for every peer and piece; used-up segments are freed.
+template <class F>
+void consume(CotPool& pool, uint32_t me, size_t cnt, F&& f) {
+  check(pool.avail >= cnt, ErrorCode::State, "silent ot: pool underflow");
+  size_t done = 0;
+  while (done < cnt) {
+    const size_t len = pool.seg_len.front(), k = std::min(len - pool.pos, cnt - done);
+    for (uint32_t j = 0; j < pool.peer.size(); ++j)
+      if (j != me) f(j, done, pool.peer[j].front(), pool.pos, k);
+    pool.pos += k;
+    done += k;
+    if (pool.pos == len) {
+      for (uint32_t j = 0; j < pool.peer.size(); ++j)
+        if (j != me) pool.peer[j].pop_front();
+      pool.seg_len.pop_front();
+      pool.pos = 0;
+    }
+  }
+  pool.avail -= cnt;
+}
+
+// The next `cnt` entries toward every peer, as contiguous copies.
+struct Entries {
+  std::vector<std::vector<Block>> K, M;
+  std::vector<std::vector<uint8_t>> x;
+};
+Entries take_entries(CotPool& pool, uint32_t n, uint32_t me, size_t cnt) {
+  Entries e{std::vector<std::vector<Block>>(n), std::vector<std::vector<Block>>(n),
+            std::vector<std::vector<uint8_t>>(n)};
+  for (uint32_t j = 0; j < n; ++j) {
+    if (j == me) continue;
+    e.K[j].resize(cnt);
+    e.M[j].resize(cnt);
+    e.x[j].resize(cnt);
+  }
+  consume(pool, me, cnt, [&](uint32_t j, size_t off, const CotPool::Segment& sg, size_t st, size_t k) {
+    std::copy_n(sg.K.begin() + st, k, e.K[j].begin() + off);
+    std::copy_n(sg.M.begin() + st, k, e.M[j].begin() + off);
+    std::copy_n(sg.x.begin() + st, k, e.x[j].begin() + off);
+  });
+  return e;
 }
 
 // Runs c LPN instances with every peer, in both directions (4 rounds).
@@ -162,7 +205,9 @@ Task<void> run_instances(Protocol& P, OtSetup& S, CotPool& pool, size_t c) {
   const size_t leaves = size_t(1) << l, h = prm.trees(), N = prm.n(), k = prm.k, cost = prm.cost();
   const size_t T = c * h, rows = c * N;
   check(pool.available() >= c * cost, ErrorCode::State, "silent ot: pool underflow");
-  const size_t base = pool.pos;
+  // The consumed entries, taken out of the pool up front (used up either way).
+  const Entries in = take_entries(pool, n, me, c * cost);
+  const size_t base = 0;
   const uint64_t inst0 = pool.instances;
   pool.instances += c;
   S.silent_instances += c;
@@ -184,7 +229,7 @@ Task<void> run_instances(Protocol& P, OtSetup& S, CotPool& pool, size_t c) {
     for (uint32_t j = 0; j < n; ++j) {
       if (j == me) continue;
       alpha[j].resize(T);
-      const auto& px = pool.peer[j].x;
+      const auto& px = in.x[j];
       for (size_t t = 0; t < T; ++t) {
         const uint32_t a = prg.uniform(uint32_t(leaves));
         alpha[j][t] = a;
@@ -211,7 +256,7 @@ Task<void> run_instances(Protocol& P, OtSetup& S, CotPool& pool, size_t c) {
     Bytes mb(T * per_tree);
     const CrHash H(pair_sid(key, me, j), 0x51);
     const GgmKey gkey = ggm_key(key, me, j);
-    const auto& pk = pool.peer[j].K;
+    const auto& pk = in.K[j];
     Block* out = nK[j].data();
     parallel_for(T, [&](size_t lo, size_t hi, unsigned) {
       Block sums[2 * 24];
@@ -255,8 +300,8 @@ Task<void> run_instances(Protocol& P, OtSetup& S, CotPool& pool, size_t c) {
     prg.fill(seed, 32);
     const CrHash H(pair_sid(key, j, me), 0x51);
     const GgmKey gkey = ggm_key(key, j, me);
-    const auto& pm = pool.peer[j].M;
-    const auto& px = pool.peer[j].x;
+    const auto& pm = in.M[j];
+    const auto& px = in.x[j];
     const uint8_t* msg = inB[j].data();
     Block* out = nM[j].data();
     uint8_t* ebits = nx[j].data();
@@ -316,7 +361,7 @@ Task<void> run_instances(Protocol& P, OtSetup& S, CotPool& pool, size_t c) {
     const uint8_t* seed = inC[j].data();
     Block xprime;
     std::memcpy(xprime.w, seed + 32, kBlockBytes);
-    const auto& pk = pool.peer[j].K;
+    const auto& pk = in.K[j];
     const Block* out = nK[j].data();
     const unsigned nth = threads();
     std::vector<Wide> acc(nth);
@@ -363,10 +408,9 @@ Task<void> run_instances(Protocol& P, OtSetup& S, CotPool& pool, size_t c) {
         const size_t i = r0 + r;
         for (uint32_t j = 0; j < n; ++j) {
           if (j == me) continue;
-          const auto& pp = pool.peer[j];
-          const Block* pk = pp.K.data() + rb;
-          const Block* pm = pp.M.data() + rb;
-          const uint8_t* px = pp.x.data() + rb;
+          const Block* pk = in.K[j].data() + rb;
+          const Block* pm = in.M[j].data() + rb;
+          const uint8_t* px = in.x[j].data() + rb;
           Block sk = nK[j][i], sm = nM[j][i];
           uint8_t sx = nx[j][i];
           for (uint32_t e = 0; e < d; ++e) {
@@ -382,11 +426,7 @@ Task<void> run_instances(Protocol& P, OtSetup& S, CotPool& pool, size_t c) {
     }
   });
 
-  pool.pos += c * cost;
-  for (uint32_t j = 0; j < n; ++j)
-    if (j != me) append(pool, j, nK[j], nM[j], nx[j]);
-  pool.total = pool.total - pool.pos + rows;
-  pool.pos = 0;
+  add_segment(pool, me, rows, nK, nM, nx);
 }
 
 // Makes at least `want` entries available, keeping enough for the next instance.
@@ -404,22 +444,22 @@ Task<void> refill(Protocol& P, OtSetup& S, CotPool& pool, size_t want) {
     BoolShares sh;
     std::vector<std::vector<uint8_t>> bits;
     co_await cot_extend_random(P, S, cnt, sh, bits);
+    std::vector<std::vector<Block>> K(n), M(n);
     for (uint32_t j = 0; j < n; ++j) {
       if (j == me) continue;
-      std::vector<Block> K(cnt), M(cnt);
-      for (size_t i = 0; i < cnt; ++i) {
-        K[i] = sh.K(j, i);
-        M[i] = sh.M(j, i);
-      }
-      append(pool, j, K, M, bits[j]);
+      K[j].assign(sh.key_row(j), sh.key_row(j) + cnt);
+      M[j].assign(sh.mac_row(j), sh.mac_row(j) + cnt);
     }
-    pool.total = pool.total - pool.pos + cnt;
-    pool.pos = 0;
+    sh = BoolShares();
+    add_segment(pool, me, cnt, K, M, bits);
   }
   while (pool.available() < want + cost) {
     const size_t shortfall = want + cost - pool.available();
     size_t c = (shortfall + net - 1) / net;
-    c = std::min({c, pool.available() / cost, size_t(4)});  // bounded by the reserve and by memory
+    // One instance at a time: each holds 2^log_n entries per peer and
+    // direction (512 MiB for the standard parameters), so batching instances
+    // would save 4 rounds per extra instance at that much more memory.
+    c = std::min({c, pool.available() / cost, size_t(1)});
     co_await run_instances(P, S, pool, std::max<size_t>(c, 1));
   }
 }
@@ -429,34 +469,37 @@ Task<void> silent_take(Protocol& P, OtSetup& S, CotPool& pool, const std::vector
   const size_t m = choice.size();
   S.lpn.validate();
   if (pool.available() < m + S.lpn.cost()) co_await refill(P, S, pool, m);
-  const size_t p0 = pool.pos;
-  pool.pos += m;
   pool.served += m;
   const auto others = P.everyone_else();
-  // Derandomize: publish choice ^ (my random bit) to each peer.
-  std::vector<Writer> w(n);
-  std::vector<uint8_t> dbits(m);
-  for (uint32_t j = 0; j < n; ++j) {
-    if (j == me) continue;
-    const uint8_t* px = pool.peer[j].x.data() + p0;
-    for (size_t i = 0; i < m; ++i) dbits[i] = uint8_t((choice[i] ^ px[i]) & 1);
-    w[j].bits_raw(dbits.data(), m);
-  }
-  auto in = co_await P.exchange(make_outbox(w, others), others);
+  // Take the entries straight into the output (keys still random-choice) and
+  // the random bits into a side buffer; the pool frees used-up segments.
   out = BoolShares(n, me, m);
   out.bit = choice;
+  std::vector<std::vector<uint8_t>> rx(n);
+  for (uint32_t j = 0; j < n; ++j)
+    if (j != me) rx[j].resize(m);
+  consume(pool, me, m, [&](uint32_t j, size_t off, const CotPool::Segment& sg, size_t st, size_t k) {
+    std::copy_n(sg.K.begin() + st, k, out.key_row(j) + off);
+    std::copy_n(sg.M.begin() + st, k, out.mac_row(j) + off);
+    std::copy_n(sg.x.begin() + st, k, rx[j].begin() + off);
+  });
+  // Derandomize: publish choice ^ (my random bit) to each peer.
+  std::vector<Writer> w(n);
+  for (uint32_t j = 0; j < n; ++j) {
+    if (j == me) continue;
+    for (size_t i = 0; i < m; ++i) rx[j][i] = uint8_t((choice[i] ^ rx[j][i]) & 1);
+    w[j].bits_raw(rx[j].data(), m);
+    rx[j] = std::vector<uint8_t>();
+  }
+  auto in = co_await P.exchange(make_outbox(w, others), others);
   const Block D = S.gk.delta;
   for (uint32_t j = 0; j < n; ++j) {
     if (j == me) continue;
     Reader rd(in[j]);
     const std::vector<uint8_t> dj = rd.bits_raw(m);
     rd.expect_done();
-    const Block* pk = pool.peer[j].K.data() + p0;
-    const Block* pm = pool.peer[j].M.data() + p0;
-    for (size_t i = 0; i < m; ++i) {
-      out.M(j, i) = pm[i];
-      out.K(j, i) = pk[i] ^ masked(dj[i], D);
-    }
+    Block* pk = out.key_row(j);
+    for (size_t i = 0; i < m; ++i) pk[i] ^= masked(dj[i], D);
   }
 }
 

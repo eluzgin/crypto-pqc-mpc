@@ -95,3 +95,27 @@ TEST_CASE(serialization_roundtrip) {
   Reader rc(cut);
   REQUIRE_THROWS_CODE(BoolShares::deserialize(rc), ErrorCode::Format);
 }
+
+// One mac/key row per other party; truncate keeps the first elements in place;
+// a size field larger than the input could hold is rejected before allocating.
+TEST_CASE(bool_shares_compact_rows) {
+  auto dealer = TrustedDealer::create(3, {});
+  auto ep = dealer->endpoint(1);
+  BoolShares b = ep->random_bits("x", 50);
+  REQUIRE(b.mac.size() == 2 * 50 && b.key.size() == 2 * 50);
+  const BoolShares ref = b;
+  b.truncate(20);
+  REQUIRE(b.size == 20 && b.mac.size() == 40);
+  for (size_t i = 0; i < 20; ++i)
+    for (uint32_t j : {0u, 2u}) REQUIRE(b.M(j, i) == ref.M(j, i) && b.K(j, i) == ref.K(j, i) && b.bit[i] == ref.bit[i]);
+  Writer w;
+  ref.serialize(w);
+  REQUIRE(w.data().size() == 16 + (50 + 7) / 8 + 2 * 2 * 50 * kBlockBytes);
+  Writer big;
+  big.u32(3);
+  big.u32(1);
+  big.u64(uint64_t(1) << 40);
+  big.raw(w.data().data() + 16, 64);
+  Reader rb(big.data());
+  REQUIRE_THROWS_CODE(BoolShares::deserialize(rb), ErrorCode::Format);
+}

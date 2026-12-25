@@ -172,11 +172,35 @@ against n−1 malicious parties and post-quantum throughout. `ot.h` and
      opens d = y_1 ⊕ y_m and combines (x_1 ⊕ x_m, y_1, z_1 ⊕ z_m ⊕ d·x_m).
      The bucket-size formula follows WRK's analysis and should be checked
      against the paper in review.
+   * *Rounds:* coin tosses are chained: each party reveals its share of coin
+     k together with a commitment to its share of coin k+1, so a coin costs
+     one round (the first of a run costs one more, for the commitments).
+     The leaky-AND check and the bucket permutation come from one coin,
+     revealed in the round that echoes d (every d is fixed by then), and the
+     bucket differences d = y_1 ⊕ y_m are opened in the round that commits
+     the check value. A chunk costs 9 rounds with silent OT (11 with IKNP),
+     whatever its size: 4 for the aBits (OTs, coin, opening, echo) and 5 for
+     the leaky AND and bucketing (half-AND, d, echo and coin, commitment and
+     bucket opening, check opening). Opening the bucket differences before
+     the check value is opened reveals only y differences, which are
+     independent of the honest parties' x; the check verdict still comes
+     before any triple is used.
 
-`PreprocessProtocol` runs these steps in chunks (2^16 triples by default) and
+`PreprocessProtocol` runs these steps in chunks (`kDefaultChunk` = 2^20
+triples, so B = 3; lower `Request::chunk` to save memory) and
 returns a `PreprocessedRandomness` store. The store serves requests in the
 order the protocols make them, serializes, and forwards edaBit requests to a
-fallback provider. Tests cover:
+fallback provider. It keeps material in the chunks it was added in (moved
+in, not copied) and frees a chunk once it is used up, so it holds only what
+is still unused; the saved format is unchanged (the remaining elements,
+concatenated).
+
+*Memory.* Boolean shares store one MAC row and one key row per other party
+(n − 1 rows, not n). A triple chunk's working set is bounded by
+`Request::chunk`; the largest remaining item is the set of triples the
+edaBit conversions consume in one shared evaluation (about 12 million at
+n = 2 for ML-DSA-44, roughly 1.2 GB per party), which keeps them to one set
+of GMW rounds. Tests cover:
 
 * COT relations for every pair, including after setup serialization.
 * KOS rejecting a receiver with corrupted seeds.
@@ -222,12 +246,23 @@ full-range values mod q (masks for w) and mod p, and small-range values
    * *Small range* (2^nb < m): each value is checked once against a fresh
      verified checker in the same way, so its error must be zero.
    Full-range requests are served by verified checkers directly.
+8. **Rounds.** All moduli and kinds advance together through four phases,
+   each one shared GMW evaluation (`gmw_eval_multi`: equal-depth AND layers
+   of all circuits open in one round) followed by one opening round: (A)
+   the range test of the candidates, (B) every conversion, (C) the bucket
+   checks of the checkers, (D) the checks of small-range values against
+   verified checkers. C stays before D, so a small-range value is only
+   combined with checkers that passed their own check. All random bits of a
+   run come from one aBit call, and COPE runs once per modulus. One presign
+   preprocessing run (ML-DSA-44) takes about 300 rounds, of which about 140
+   are GMW depth (22 + 64 + 25 + 25) and most of the rest triple chunks.
 
 `Request` lists the bits, triples and edaBit kinds to produce;
 `UsageRecorder` measures a protocol's consumption in a dry run (against a
 dealer, counts only) and scales it by a margin, since `bounded_edabits`
 rejection is random. The triples consumed internally by the edaBit circuits
-are generated on the fly in batches of 2^15–2^17.
+are generated before each phase, in chunks of up to `Request::chunk`;
+leftovers carry over to the next phase.
 
 Tests: COPE relations under MAC-checked openings (n = 3, both moduli); edaBit
 values, bits and ranges for n = 2 and 3; inconsistent masks caught on both
@@ -287,8 +322,14 @@ there is no new state that could be replayed.
 
 *Network shape.* Four rounds per refill and one per request, with small
 messages: for the default parameters a refill sends about 0.9 MB per
-direction and yields 14.6 million OTs. Up to four instances run in one
-refill when the reserve can pay for them.
+direction and yields 14.6 million OTs. One instance runs per refill: an
+instance holds 2^24 entries per peer and direction (about 0.55 GB with
+λ = 128), so batching instances would save four rounds per extra instance
+at that much more memory.
+
+*Memory.* The pool keeps each instance's output as its own segment (no
+copy into a growing array), hands entries out in order straight into the
+requested shares, and frees a segment once it is used up.
 
 *Parameters.* `LpnParams::standard()` is n = 2^24, k = 2^21, t = 2048
 (blocks of 2^13), d = 10. These are larger than Ferret's published sets on

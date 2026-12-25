@@ -20,26 +20,40 @@
 // Rounds: 4 per batch of instances, 1 per request served from the pool.
 #pragma once
 
+#include <deque>
+
 #include "pqc_mpc/ot.h"
 
 namespace pqc_mpc::ot {
 
 // Random correlated OTs with every peer, in both directions, for one run.
 // Entry i toward peer j: K[i] (I am sender), M[i] and x[i] (I am receiver).
+// Entries are held in segments (one per LPN instance, or the bootstrap batch)
+// and handed out in order; a segment is freed once it is used up.
 class CotPool {
  public:
   CotPool(uint32_t n, uint32_t me);
-  struct Peer {
+  struct Segment {
     std::vector<Block> K, M;
     std::vector<uint8_t> x;
   };
-  std::vector<Peer> peer;
-  size_t pos = 0;         // entries before pos are used up (same for all peers)
-  size_t total = 0;       // entries held per peer
-  uint64_t instances = 0; // LPN instances run so far (tweak counter)
-  uint64_t served = 0;    // OTs handed out
-  Bytes key;              // per-run public key for hashes and the code
-  size_t available() const { return total - pos; }
+  std::vector<std::deque<Segment>> peer;  // per peer; empty for me
+  std::deque<size_t> seg_len;             // entries per segment (same for all peers)
+  size_t pos = 0;                         // used entries of the front segment
+  size_t avail = 0;                       // unused entries per peer
+  uint64_t instances = 0;                 // LPN instances run so far (tweak counter)
+  uint64_t served = 0;                    // OTs handed out
+  Bytes key;                              // per-run public key for hashes and the code
+  size_t available() const { return avail; }
+
+  // Chained coin tossing for the preprocessing checks (preprocess.cpp): each
+  // party reveals its share of coin k together with a commitment to its share
+  // of coin k+1, so every coin after the first costs one round.
+  bool coin_primed = false;
+  uint64_t coin_index = 0;
+  uint8_t coin_mine[32] = {};
+  uint8_t coin_next[32] = {};
+  std::vector<Bytes> coin_commit;  // per peer: commitment to its share of coin coin_index
 };
 
 // Creates S.pool for the lifetime of the scope unless one exists already.

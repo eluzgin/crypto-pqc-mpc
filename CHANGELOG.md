@@ -31,6 +31,61 @@
 - New fault hook `corrupt_check` and test
   `leaky_and_check_catches_corrupt_check_value`.
 
+### Fewer rounds
+- **Chained coin tossing.** A coin costs one round instead of two: each
+  party reveals its share together with a commitment to its next share.
+- **Merged triple rounds.** The leaky-AND check and the bucket permutation
+  share one coin, revealed with the echo of d; the bucket differences are
+  opened with the check commitment. A triple chunk costs 9 rounds with
+  silent OT (was 15) and 11 with IKNP (was 17). New test
+  `triple_chunk_round_count`.
+- **Larger chunks.** `kDefaultChunk` = 2^20 triples (bucket size 3 instead
+  of 4), used by `Request::chunk` and as the cap for the edaBit triples.
+- **`gmw_eval_multi`.** Several circuits evaluated side by side; AND layers
+  of equal depth share one opening round. `gmw_eval` is the one-circuit
+  case. New test `gmw_eval_multi_shares_rounds`.
+- **edaBits in four phases.** Range test, conversions, checker buckets and
+  small-range checks each run as one shared evaluation for all moduli and
+  kinds, with one aBit call per run and one COPE call per modulus. The
+  checker buckets are still verified before small-range values are checked
+  against them.
+- `PreprocessProtocol::rounds()` is printed by the heavy tests.
+
+| Per presign attempt (silent OT) | Rounds | Traffic | Time |
+|---|---|---|---|
+| Before | 1926 | 632 MB | 53 s |
+| After | 300 | 546 MB | 36 s |
+
+With IKNP: 289 rounds, 4.2 GB, 41 s (was 5.0 GB, 59 s). Peak memory of the
+silent heavy test: 14.8 GB for both parties (was 15.3 GB).
+
+### Less memory
+- **The store frees used material.** `PreprocessedRandomness` keeps bits
+  and triples in the chunks they were added in (moved in, not copied) and
+  frees a chunk once it is used up. Before, every `add_triples` copied the
+  whole store and used triples were never freed, so the edaBit work store
+  held every triple of the run. The saved format is unchanged. New test
+  `store_chunks_in_order_and_serialize`.
+- **Compact Boolean shares.** `BoolShares` stores n − 1 MAC and key rows
+  instead of n (the owner's row was unused), halving share memory at
+  n = 2. `row(j)` asserts j ≠ me in debug builds; `truncate()` shrinks in
+  place, used to drop the aBit check bits without a copy. The serialized
+  format is unchanged. New test `bool_shares_compact_rows`.
+- **Silent OT pool in segments.** Each LPN instance's output is its own
+  segment, handed out in order straight into the requested shares and
+  freed when used up; one instance per refill instead of up to four.
+- **Hardening:** `BoolShares::deserialize` bounds the element count by the
+  input length before allocating.
+
+| Silent heavy test, both parties | Peak heap | Peak resident | Presign attempt |
+|---|---|---|---|
+| Before | 11.1 GB | 14.0 GB | 38 s |
+| After | 5.1 GB | 8.6 GB | 29 s |
+
+With IKNP (the default) the peak heap is 4.3 GB for both parties (not
+measured before) and a presign attempt takes about 34 s (was 41 s).
+Traffic and rounds are unchanged.
+
 ### Measured (ML-DSA-44, 2 parties, one machine)
 | Per presign attempt | Traffic | Time |
 |---|---|---|

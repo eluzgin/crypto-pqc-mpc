@@ -108,9 +108,9 @@ std::vector<BoolShares> TrustedDealer::make_bits(const std::vector<std::vector<u
     for (uint32_t j = 0; j < n_; ++j) {
       if (i == j) continue;
       // K_j[x_i] random, M_j[x_i] = K ^ x_i * Delta_j
-      Block* k = out[j].key.data() + size_t(i) * C;
+      Block* k = out[j].key_row(i);
       prg_.fill(k, C * kBlockBytes);
-      Block* m = out[i].mac.data() + size_t(j) * C;
+      Block* m = out[i].mac_row(j);
       const Block& dj = keys_[j].delta;
       for (size_t c = 0; c < C; ++c) m[c] = k[c] ^ masked(shares[i][c], dj);
     }

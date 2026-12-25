@@ -143,8 +143,15 @@ set_threads(8);                      // optional: worker threads for local work
 ```
 
 Measured for ML-DSA-44 at 2 parties on one machine (14 threads), per presign
-attempt: 5.0 GB and 59 s with IKNP, 0.63 GB and about 53 s with silent OT. A
-refill of 14.6 million OTs takes four rounds and under 1 MB per direction.
+attempt: 4.2 GB, 41 s and 289 rounds with IKNP; 0.55 GB, 36 s and 300 rounds
+with silent OT. A refill of 14.6 million OTs takes four rounds and under 1 MB
+per direction. Over a network each round adds one round-trip time: at 50 ms,
+300 rounds add about 15 s per attempt. Peak memory in that test is about
+5 GB of heap (8.6 GB resident) for the two parties together, so roughly
+2.5 GB per party. Most of it is the AND triples that the edaBit conversions
+consume in one evaluation and one silent OT instance (about 0.55 GB per
+party); `Request::chunk` (default 2^20 triples) bounds the working set of
+each triple chunk.
 The leaky-AND check sends 40 bits per triple and peer (`kLeakyCheckBits`,
 the statistical parameter) instead of a λ-bit block; see `docs/DESIGN.md`
 §6 for the argument, which is this library's own and awaits review.
